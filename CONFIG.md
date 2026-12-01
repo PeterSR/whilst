@@ -26,7 +26,7 @@ Durations are Go duration strings and always need a unit: `"500ms"`, `"30s"`, `"
 
 ## Facts
 
-A fact is a named value that the engine keeps current, together with the time it last changed. Each `[fact.NAME]` table names exactly one source: a kind the application registered, or one of the two built-in kinds below.
+A fact is a named value that the engine keeps current, together with the time it last changed. Each `[fact.NAME]` table names exactly one source: a kind the application registered, or one of the three built-in kinds below.
 
 Fact names are identifiers (letters, digits and `_`, not starting with a digit) and cannot be a [reserved name](#reserved-names).
 
@@ -38,6 +38,7 @@ Keys every fact accepts:
 | `initial` | The value before the first reading. For a fact whose source reads on its own soon after start (an `expr` fact, or a registered kind marked rereadable), it is only a guess: rules that read the fact wait for a real reading before acting. For other facts (a `state` fact, or a source that may never report, such as a signal) it is taken as the real value. |
 | `debounce` | A duration: a new value must hold this long before it counts, so shorter blips are ignored. |
 | `transform` | Only for registered kinds. A CEL expression applied to the raw value, which it sees as `value`, such as `"!value"` or `"value / 1000"`. The result is then converted to `type`. |
+| `event` | Only for registered kinds whose source reports occurrences rather than being read (not rereadable, such as a signal). `true` makes every arrival count as an occurrence, also one with the same value as before: see [Event facts](#event-facts). Cannot be combined with `debounce`. |
 
 A registered kind may accept more keys of its own.
 
@@ -67,12 +68,51 @@ A `state` fact is never read: only `set` actions in rules change it (see [Action
 
 A state fact's value survives restarts and reboots (as long as it is still allowed), and a reload keeps it if it is still allowed by the new definition.
 
+### state_machine facts
+
+```toml
+[fact.trip]
+state_machine = ["idle", "waiting", "commuting", "settled"]  # the states; the first is the initial one
+transitions = [
+  { from = "idle", to = "waiting", when = "hotspot" },
+  { from = ["idle", "waiting"], to = "commuting", when = "hotspot && !base_seen",
+    do = [{ set = { mode = "away" } }] },
+  { from = ["waiting", "commuting"], to = "settled", when = "on_base" },
+  { from = "waiting", to = "settled", after = "15m" },
+]
+```
+
+A `state_machine` fact holds one of its states, as a string, and only its transitions move it. `initial` may name another state to start in; `debounce` and `transform` are not allowed, and a `set` action cannot write it.
+
+| Transition key | Meaning |
+|---|---|
+| `from` | A state, a list of states, or `"*"` for any state other than `to`. Required. |
+| `to` | The state it moves to. Required; it may not be one of the `from` states. |
+| `when` | A CEL condition. |
+| `after` | A duration: the machine must have been in its current state at least this long. |
+| `do` | Actions to run once each time the transition is taken: one action table or a list, as for rule `enter`. |
+
+A transition needs `when`, `after` or both. In each evaluation, the first transition in file order that leaves the current state and whose `when` and `after` hold is taken; then the transitions are checked again from the new state, so a chain of transitions whose conditions already hold happens at once (each one runs its own `do`). A machine takes at most as many transitions in one evaluation as it has states; one that keeps moving stops there with an error in status and goes on at the next `tick`.
+
+State machines are computed in the same order as `expr` facts: an `expr` fact may read a machine, and a machine's `when` may read `expr` facts, but not both ways round (that is a cycle, and an error). So a fact computed from a machine already has the machine's new state in the evaluation where it moved. `after` is scheduled exactly, like a `since()` comparison. A `when` that reads a fact whose value is still a guess, or that cannot be evaluated, does not hold.
+
+`since('trip')` is the time since the machine last moved; `after` counts from the same moment, or, before the machine has moved, from when whilst first evaluated it. A machine keeps its state across a restart of whilst and across a reload (as long as the state still exists), and starts over in its initial state after a reboot.
+
+### Event facts
+
+Most facts are values: an update with the same value as before changes nothing. A fact with `event = true` is a stream of occurrences instead, for sources such as a button press or a signal that says "something happened". Every arrival counts, even with the same value:
+
+- `since('button')` restarts at each occurrence.
+- The fact's value is the value of the last occurrence. Reading it in a condition is rarely what you want, since it stays that way; compiling the config warns about it outside `on` rules.
+- A rule with `on` runs its actions once per occurrence (see [Rules](#rules)).
+
 ## Rules
 
 ```toml
 [[rule]]
 name     = "focus"            # optional
-while    = "mode == 'focus'"  # required
+while    = "mode == 'focus'"  # required, except with on
+on       = "button"           # optional: see below
 hold     = "busy"             # optional
 linger   = "1m"               # optional
 priority = 10                 # optional
@@ -84,7 +124,8 @@ exit     = [{ set = { mode = "normal" } }] # optional
 | Key | Meaning |
 |---|---|
 | `name` | A non-empty string, unique among rules. Rule state is kept by name. Names starting with `ensure:` are reserved for temporary rules. Without a name, the rule is [named after its content](#unnamed-rules). |
-| `while` | Required. A CEL condition (it must be a `bool`). While it is true the rule matches: its outputs are held. |
+| `while` | A CEL condition (it must be a `bool`). While it is true the rule matches: its outputs are held. Required, except in a rule with `on`. |
+| `on` | The name of an [event fact](#event-facts). The rule then runs its `enter` actions when the event occurs and `while` (if given) holds at that moment. See below. |
 | `hold` | A CEL condition that keeps a matching rule matching while it is true, even when `while` is not. The rule starts only on `while`. This gives hysteresis: `while = "battery < 20"` with `hold = "battery < 30"`. |
 | `linger` | A positive duration: the rule keeps matching this long after its condition (`while`, or `hold` if it has one) turns false. If the condition turns true again within that time, the rule simply carries on, with no exit or enter actions. |
 | `priority` | An integer. Rules are evaluated and listed highest first, ties in file order. Temporary rules come before every config rule. |
@@ -93,6 +134,22 @@ exit     = [{ set = { mode = "normal" } }] # optional
 Every other key is an output. The application registers outputs by name and parses their values; a key that is neither one of the above nor an output is an error that lists the outputs there are.
 
 When several rules match, each output gets the claims of all of them and holds their union.
+
+### Rules with on
+
+```toml
+[[rule]]
+name  = "dock-button"
+on    = "button"
+while = "docked"
+enter = [{ set = { mode = "away" } }]
+```
+
+A rule with `on` reacts to occurrences of an event fact rather than holding something while a condition is true. It needs `enter` actions and can have nothing to undo: no `exit`, `hold`, `linger` or outputs. Its `while` is checked against the facts at the moment the occurrence is evaluated; if it reads a fact whose value is still a guess, the occurrence is ignored. Occurrences that arrive before the engine has settled at start are evaluated once it has. Occurrences that arrive before the engine next evaluates run the actions once. Usually that means only occurrences a few milliseconds apart, but the gap can be longer while the engine is busy or holding back evaluation for a batch of updates (up to a second).
+
+### Causes
+
+When a rule starts or stops matching, a rule with `on` fires, or a state machine takes a transition, the engine records why: the facts it depends on that changed (directly, or through `expr` facts and state machines it reads), with their old and new values and who changed them (a rule's `set` action, a transition), or else something like `since('ac') passed 30m0s`, `linger of 1m0s ended`, `the time of day`, `config reloaded`. Status shows the cause of each rule's last change, logs include it, and the application's action runner may receive it with the actions.
 
 If a condition cannot be evaluated (a fact it reads has no value yet, say), the rule keeps its current state and status shows the error. A rule whose condition reads a fact whose value is still a guess also keeps its state until the fact has really been read.
 
@@ -110,7 +167,7 @@ The other actions of a rule run in the order listed, and one rule's exit actions
 
 ### Unnamed rules
 
-A rule without a `name` is named `rule-` followed by the first 8 hex digits of a SHA-256 hash of its content: `while`, `hold`, its outputs and its `enter` and `exit` actions (not `priority` or `linger`). Two rules with the same content get `-2`, `-3` and so on after the first. Because the name follows the content rather than the position, reordering rules keeps each rule's state, but editing a rule's content makes it a new rule (the old one stops matching and runs its exit actions). Give rules with actions a name.
+A rule without a `name` is named `rule-` followed by the first 8 hex digits of a SHA-256 hash of its content: `while`, `on`, `hold`, its outputs and its `enter` and `exit` actions (not `priority` or `linger`). Two rules with the same content get `-2`, `-3` and so on after the first. Because the name follows the content rather than the position, reordering rules keeps each rule's state, but editing a rule's content makes it a new rule (the old one stops matching and runs its exit actions). Give rules with actions a name.
 
 ## Expressions
 
@@ -135,7 +192,7 @@ A comparison of `since('fact')` with a literal duration, such as `since('ac') < 
 
 These cannot be used as fact names: `now`, `hour`, `minute`, `weekday`, `value`, `since`, `duration`, `timestamp`, and CEL's keywords and literals: `true`, `false`, `null`, `in`, `as`, `break`, `const`, `continue`, `else`, `for`, `function`, `if`, `import`, `let`, `loop`, `package`, `namespace`, `return`, `var`, `void`, `while`.
 
-Rule keys (`name`, `while`, `hold`, `priority`, `linger`, `enter`, `exit`) cannot be output names.
+Rule keys (`name`, `while`, `on`, `hold`, `priority`, `linger`, `enter`, `exit`) cannot be output names.
 
 ## Persistence
 

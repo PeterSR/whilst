@@ -12,14 +12,16 @@ go get github.com/PeterSR/whilst
 
 ## What the engine provides
 
-- **Facts** with types, transforms, debounce and an `initial` value, plus two kinds built in: `expr` (a CEL expression over other facts) and `state` (a value only rules change, through `set` actions).
-- **Rules** with a CEL `while` condition, optional `hold` (hysteresis: once on, stay on while this is true), `linger` (stay on for a while after the condition ends), `priority`, `enter` and `exit` actions, and any number of outputs.
+- **Facts** with types, transforms, debounce and an `initial` value, plus three kinds built in: `expr` (a CEL expression over other facts), `state` (a value only rules change, through `set` actions) and `state_machine` (states with guarded and timed transitions, each with its own actions). Facts from a registered kind can be **events**, where every occurrence counts.
+- **Rules** with a CEL `while` condition, optional `hold` (hysteresis: once on, stay on while this is true), `linger` (stay on for a while after the condition ends), `priority`, `enter` and `exit` actions, and any number of outputs. A rule with `on` runs actions once per occurrence of an event.
+- **Causes**: each rule's last change records why, from the fact that moved (through any `expr` facts and state machines in between) to time passing; status and logs show it, and an action runner can receive it.
 - **Time**: `since('fact')` in conditions, and exact wake-ups for comparisons like `since('ac') < duration('30m')`, so nothing polls. Other clock use (`hour >= 21`) is re-checked on a tick.
 - **Guesses**: values remembered from before a reboot, and initial values, are provisional. Replacing a guess is not a change, and rules do not act on a guess.
 - **Persistence**: fact values and change times, rule state, output state and temporary rules survive a restart, and the engine knows when the machine itself restarted.
+- **Scenario tests**: package `whilsttest` plays fact changes against a config on a virtual clock, from Go or from TOML scenario files, and checks which rules match, what outputs hold and which actions ran.
 - **Temporary rules** added at run time (for a duration, until a time, while a condition holds, or tied to the life of a caller), and status snapshots that explain why each rule and output is in its state.
 
-[CONFIG.md](CONFIG.md) is the reference for everything the library defines in a config: `include`, `tick`, `settle`, the generic fact keys, `expr` and `state` facts, rule keys, the `set` action, the CEL extras, reserved names and how unnamed rules are named.
+[CONFIG.md](CONFIG.md) is the reference for everything the library defines in a config: `include`, `tick`, `settle`, the generic fact keys, `expr`, `state` and `state_machine` facts, event facts, rules with `on`, causes, rule keys, the `set` action, the CEL extras, reserved names and how unnamed rules are named.
 
 ## Plugging in an application
 
@@ -69,7 +71,7 @@ The interfaces an application implements are in package `plugin`:
 |---|---|
 | `Source` | Reads one fact: `Start(ctx, emit)`, `Refresh()`, `Describe()`. |
 | `Output` | Holds something while rules want it: parses a rule's value, reconciles to the union of all matching rules' wants, reports status, persists its own state. |
-| `Runner` | Runs a rule's enter or exit actions, in order. `set` actions are handled by the engine. |
+| `Runner` | Runs a rule's enter or exit actions, in order. `set` actions are handled by the engine. A runner that also implements `CauseRunner` receives the causes. |
 | `Lifetimes` | Tells the engine when the holder of a temporary rule has gone. |
 
 [example_test.go](example_test.go) is a complete small application, run as a test: a fact kind whose values the application pushes in over a channel, an output that prints what it holds, and a status read while the engine runs.
@@ -120,7 +122,7 @@ if err != nil {
 ```
 
 - **Through `Do` only**: `Ensure`, `EnsureNow`, `Release`, `Snapshot`, `Reload`, `SetConfigError`, `RefreshAll`, `Apply` and `Evaluate` must run on the engine goroutine.
-- **From any goroutine**: `Do`, `Wake` (evaluate soon) and `Resumed` (the machine woke from sleep; every source re-reads).
+- **From any goroutine**: `Do`, `Wake` (evaluate soon), `Resumed` (the machine woke from sleep; every source re-reads) and `Batch` (hold back evaluation while updates that belong together arrive, such as two properties from one D-Bus signal reaching two sources; call the returned function when done).
 - **Before `Run`**: `Restore`. `Do` called before `Run` starts waits for it.
 - **After `Run` returns**, `Do` runs nothing and returns `false` at once, so a late request cannot hang; `Wake`, `Resumed` and the `emit` functions of sources drop what they get.
 - Never call `Do` from the engine goroutine itself: not inside a `Do` function, and not from a plugin method the engine calls (`Output.Reconcile`, `Runner.Run`, `Source.Refresh` and so on), or it deadlocks.
