@@ -9,6 +9,7 @@
 //   - plugin: the interfaces an application implements (sources, outputs,
 //     an action runner, lifetimes)
 //   - engine: the reconcile loop, temporary rules, status and the state file
+//   - whilsttest: scenario tests of a config on a virtual clock
 //
 // The engine's state belongs to the goroutine that runs engine.Engine.Run;
 // other goroutines reach it through engine.Engine.Do. The package
