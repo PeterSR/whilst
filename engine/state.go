@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -42,12 +43,17 @@ type factState struct {
 	// Def identifies the fact's definition (source, type, transform). A
 	// value remembered under another definition is only a guess.
 	Def string `json:"def,omitempty"`
+	// Entered is when a state machine that has not moved was first
+	// evaluated (see fact.entered).
+	Entered time.Time `json:"entered,omitzero"`
 }
 
 type ruleState struct {
 	Matched    bool      `json:"matched"`
 	Since      time.Time `json:"since,omitzero"`
 	FalseSince time.Time `json:"false_since,omitzero"`
+	// Fired is when a rule with on last ran its actions.
+	Fired time.Time `json:"fired,omitzero"`
 }
 
 type tempState struct {
@@ -89,6 +95,16 @@ func (e *Engine) Restore() error {
 			continue
 		}
 		v := value.FromJSON(fs.Value)
+		if f.Def.Kind == config.SrcStateMachine {
+			// A machine keeps its state within a boot; after a reboot it
+			// starts over in its initial state, since its timed
+			// transitions would otherwise count time it never saw.
+			if st, ok := v.(string); ok && sameBoot && slices.Contains(f.Def.States, st) {
+				f.Value, f.Has, f.Provisional, f.Changed = st, true, false, fs.Changed
+				f.entered = fs.Entered
+			}
+			continue
+		}
 		if f.Def.Kind == config.SrcState {
 			if cv, err := value.Coerce(v, f.Def.Type); err == nil {
 				v = cv
@@ -133,7 +149,14 @@ func (e *Engine) Restore() error {
 		return nil
 	}
 	for _, r := range e.rules {
-		if rs, ok := st.Rules[r.Def.Name]; ok {
+		rs, ok := st.Rules[r.Def.Name]
+		switch {
+		case !ok:
+		case r.Def.On != "":
+			// A rule with on never matches, also when the config was
+			// edited while whilst was stopped and it used to.
+			r.Fired = rs.Fired
+		default:
 			r.Matched, r.Since, r.FalseSince = rs.Matched, rs.Since, rs.FalseSince
 		}
 	}
@@ -187,11 +210,11 @@ func (e *Engine) save(force bool) {
 	}
 	for name, f := range e.facts {
 		if f.Has && (!f.Provisional || f.Def.Kind == config.SrcState) {
-			st.Facts[name] = factState{Value: f.Value, Changed: f.Changed, Def: defKey(f.Def)}
+			st.Facts[name] = factState{Value: f.Value, Changed: f.Changed, Def: defKey(f.Def), Entered: f.entered}
 		}
 	}
 	for _, r := range e.rules {
-		st.Rules[r.Def.Name] = ruleState{Matched: r.Matched, Since: r.Since, FalseSince: r.FalseSince}
+		st.Rules[r.Def.Name] = ruleState{Matched: r.Matched, Since: r.Since, FalseSince: r.FalseSince, Fired: r.Fired}
 	}
 	for _, o := range e.outputs {
 		if raw := o.Save(); len(raw) > 0 {
@@ -276,13 +299,17 @@ func (e *Engine) Reload(comp *Compiled) {
 	// actions, as if they had stopped matching.
 	kept := map[string]bool{}
 	for _, r := range e.rules {
-		kept[r.Def.Name] = true
+		if r.Def.On == "" {
+			// A rule that became one with on no longer matches.
+			kept[r.Def.Name] = true
+		}
 	}
 	t := now()
 	for _, r := range oldRules {
 		if r.Matched && !kept[r.Def.Name] {
 			slog.Info("rule removed by reload while it matched; running its exit actions", "rule", r.Def.Name)
-			e.runActions(r, "exit", r.Def.Exit, t)
+			r.Cause = []plugin.Cause{{Reason: "removed from the config by a reload"}}
+			e.runActions(r.Def.Name, "exit", r.Def.Exit, r.Cause, "rule "+r.Def.Name, t)
 		}
 	}
 	e.startSources()
@@ -290,6 +317,7 @@ func (e *Engine) Reload(comp *Compiled) {
 	e.settled = true
 	e.dirty = true
 	e.configError = ""
+	e.reasons = append(e.reasons, "config reloaded")
 	slog.Info("config reloaded", "facts", len(comp.Facts), "rules", len(comp.Rules))
 }
 

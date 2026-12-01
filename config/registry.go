@@ -8,7 +8,8 @@ import (
 
 // Registry holds what an application adds to the config language: the fact
 // source kinds and action kinds it implements, and where presets come from.
-// The core itself only knows expr and state facts and the set action.
+// The core itself only knows expr, state and state_machine facts and the set
+// action.
 //
 // Register everything before loading a config; a Registry is not safe for
 // concurrent changes.
@@ -60,7 +61,7 @@ type FactKind struct {
 	// "command".
 	Name string
 	// Keys lists the other keys a fact of this kind accepts, besides the
-	// generic type, initial, transform and debounce.
+	// generic type, initial, transform, debounce and event.
 	Keys []string
 	// Rereadable is set when the source gets a real reading on its own soon
 	// after it starts. Only such facts can hold guesses (an initial value,
@@ -117,12 +118,12 @@ type ActionKind struct {
 
 // coreFactKinds and coreActionKinds are the kinds the core implements itself.
 var (
-	coreFactKinds   = []string{SrcExpr, SrcState}
+	coreFactKinds   = []string{SrcExpr, SrcState, SrcStateMachine}
 	coreActionKinds = []string{"set"}
 )
 
 // AddFactKind registers a fact source kind. Kinds are listed in messages in
-// the order they were added, before expr and state. It panics on a missing
+// the order they were added, before expr, state and state_machine. It panics on a missing
 // parser, a name that is already taken, or a key that is another kind's name
 // (in either direction), since a table with that key would name two kinds.
 func (r *Registry) AddFactKind(k FactKind) {
@@ -191,7 +192,8 @@ func (r *Registry) AddActionKind(k ActionKind) {
 	r.actions = append(r.actions, &k)
 }
 
-// FactKindNames lists every fact kind: registered ones, then expr and state.
+// FactKindNames lists every fact kind: registered ones, then expr, state
+// and state_machine.
 func (r *Registry) FactKindNames() []string {
 	var out []string
 	if r != nil {

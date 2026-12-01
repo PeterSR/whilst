@@ -4,7 +4,7 @@
 // tables can carry output keys known only to the engine, and so that every
 // unknown key is reported instead of silently ignored.
 //
-// The core parses expr and state facts, rules and set actions. Every other
+// The core parses expr, state and state_machine facts, rules and set actions. Every other
 // fact source kind and action kind comes from the application, through a
 // Registry.
 package config
@@ -47,8 +47,9 @@ type Config struct {
 // The fact kinds the core implements itself. Every other kind is registered
 // by the application.
 const (
-	SrcExpr  = "expr"
-	SrcState = "state"
+	SrcExpr         = "expr"
+	SrcState        = "state"
+	SrcStateMachine = "state_machine"
 )
 
 // Fact is one declared fact. Facts are built by Load and Parse, which set
@@ -70,7 +71,13 @@ type Fact struct {
 	Spec FactSpec
 	Expr string
 	// States lists the allowed values of a state fact; nil allows any value.
+	// For a state machine it lists the machine's states.
 	States []string
+	// Transitions are a state machine's transitions, in file order.
+	Transitions []*Transition
+	// Event is set for a fact whose every arrival is an occurrence (see
+	// CONFIG.md), even when its value does not change.
+	Event bool
 
 	rereadable bool
 }
@@ -95,11 +102,30 @@ func (f *Fact) SourceKey() string {
 	return string(b)
 }
 
+// Transition is one transition of a state machine fact.
+type Transition struct {
+	// From lists the states it leaves; nil means any state but To.
+	From []string
+	To   string
+	// When is a CEL condition; empty means no condition.
+	When string
+	// After is how long the machine must have been in its current state;
+	// zero means no wait.
+	After time.Duration
+	// Do are actions run once each time the transition is taken.
+	Do []Action
+}
+
 // Rule is one [[rule]] table.
 type Rule struct {
 	Name   string
 	Origin string
-	While  string
+	// While is the rule's condition; empty only for a rule with On, where
+	// it means always.
+	While string
+	// On names an event fact: the rule runs its enter actions once for
+	// each occurrence while its condition holds, and has nothing else.
+	On string
 	// Hold, if set, keeps a matching rule matching while it is true.
 	Hold     string
 	Priority int
@@ -115,10 +141,16 @@ type Rule struct {
 }
 
 // Reserved rule keys; every other key in a rule is an output.
-var ruleKeys = map[string]bool{"name": true, "while": true, "hold": true, "priority": true, "linger": true, "enter": true, "exit": true}
+var ruleKeys = map[string]bool{"name": true, "while": true, "on": true, "hold": true, "priority": true, "linger": true, "enter": true, "exit": true}
 
-// IsRuleKey reports whether key is one that rules use themselves (name,
-// while, hold, priority, linger, enter, exit), so it cannot name an output.
+// RuleKeys lists the keys rules use themselves, in the order messages show
+// them.
+func RuleKeys() []string {
+	return []string{"name", "while", "on", "hold", "priority", "linger", "enter", "exit"}
+}
+
+// IsRuleKey reports whether key is one that rules use themselves (see
+// RuleKeys), so it cannot name an output.
 func IsRuleKey(key string) bool { return ruleKeys[key] }
 
 // Empty returns a configuration with no facts and no rules.
@@ -302,7 +334,7 @@ func (l *loader) doc(raw map[string]any, origin, dir string, top bool, depth int
 }
 
 // genericFactKeys are accepted by facts of every registered kind.
-var genericFactKeys = []string{"type", "initial", "transform", "debounce"}
+var genericFactKeys = []string{"type", "initial", "transform", "debounce", "event"}
 
 func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 	if err := expr.ValidName(name); err != nil {
@@ -326,13 +358,18 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 	}
 	kind := l.reg.factKind(f.Kind)
 	allowed := map[string]bool{f.Kind: true, "type": true, "initial": true, "debounce": true}
-	if kind != nil {
+	switch {
+	case kind != nil:
 		allowed["transform"] = true
+		allowed["event"] = true
 		for _, k := range kind.Keys {
 			allowed[k] = true
 		}
 		f.rereadable = kind.Rereadable
-	} else {
+	case f.Kind == SrcStateMachine:
+		delete(allowed, "debounce")
+		allowed["transitions"] = true
+	default:
 		f.rereadable = f.Kind == SrcExpr
 	}
 	for _, k := range sortedKeys(t) {
@@ -365,6 +402,19 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 			return nil, fmt.Errorf("debounce: %w", err)
 		}
 	}
+	if v, ok := t["event"]; ok {
+		b, ok := v.(bool)
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("event must be true or false")
+		case b && f.rereadable:
+			// A re-read (after resume, say) would count as an occurrence.
+			return nil, fmt.Errorf("event = true needs a source that reports occurrences, such as a signal; a %s fact is read, so every re-read would count as one", f.Kind)
+		case b && f.Debounce > 0:
+			return nil, fmt.Errorf("an event fact cannot have debounce: every occurrence counts")
+		}
+		f.Event = b
+	}
 
 	src := t[f.Kind]
 	if kind != nil {
@@ -382,6 +432,36 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 			return nil, fmt.Errorf("expr must be a CEL expression string")
 		}
 		f.Expr = s
+	case SrcStateMachine:
+		list, err := stringList(src)
+		if err != nil || len(list) == 0 {
+			return nil, fmt.Errorf("state_machine must be a non-empty list of states")
+		}
+		seen := map[string]bool{}
+		for _, st := range list {
+			if st == "" || st == "*" || seen[st] {
+				return nil, fmt.Errorf("state_machine: states must be distinct, non-empty and not \"*\"")
+			}
+			seen[st] = true
+		}
+		f.States = list
+		if f.Type != "" && f.Type != "string" {
+			return nil, fmt.Errorf("a state machine's type is string")
+		}
+		f.Type = "string"
+		if !f.HasInitial {
+			f.Initial, f.HasInitial = list[0], true
+		}
+		if s, ok := f.Initial.(string); !ok || !seen[s] {
+			return nil, fmt.Errorf("initial must be one of the states (%s)", strings.Join(list, ", "))
+		}
+		raw, ok := t["transitions"]
+		if !ok {
+			return nil, fmt.Errorf("a state machine needs transitions")
+		}
+		if f.Transitions, err = l.parseTransitions(raw, seen); err != nil {
+			return nil, err
+		}
 	case SrcState:
 		switch x := src.(type) {
 		case bool:
@@ -412,7 +492,7 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 			return nil, fmt.Errorf("initial: %w", err)
 		}
 	}
-	if f.HasInitial && f.Kind != SrcState {
+	if f.HasInitial && f.Kind != SrcState && f.Kind != SrcStateMachine {
 		if f.Initial, err = value.Coerce(f.Initial, f.Type); err != nil {
 			return nil, fmt.Errorf("initial: %w", err)
 		}
@@ -420,8 +500,94 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 	return f, nil
 }
 
+func (l *loader) parseTransitions(raw any, states map[string]bool) ([]*Transition, error) {
+	var list []map[string]any
+	switch x := raw.(type) {
+	case []map[string]any:
+		list = x
+	case []any:
+		for _, e := range x {
+			m, ok := e.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("transitions must be a list of tables, like { from = \"a\", to = \"b\", when = \"...\" }")
+			}
+			list = append(list, m)
+		}
+	default:
+		return nil, fmt.Errorf("transitions must be a list of tables, like { from = \"a\", to = \"b\", when = \"...\" }")
+	}
+	if len(list) == 0 {
+		return nil, fmt.Errorf("a state machine needs transitions")
+	}
+	var out []*Transition
+	for i, m := range list {
+		tr, err := l.parseTransition(m, states)
+		if err != nil {
+			return nil, fmt.Errorf("transition %d: %w", i+1, err)
+		}
+		out = append(out, tr)
+	}
+	return out, nil
+}
+
+func (l *loader) parseTransition(m map[string]any, states map[string]bool) (*Transition, error) {
+	tr := &Transition{}
+	for _, k := range sortedKeys(m) {
+		switch k {
+		case "from", "to", "when", "after", "do":
+		default:
+			return nil, fmt.Errorf("unknown key %q (expected from, to, when, after or do)", k)
+		}
+	}
+	from, err := stringList(m["from"])
+	if err != nil || len(from) == 0 {
+		return nil, fmt.Errorf("from must be a state, a list of states or \"*\" for any state")
+	}
+	if !(len(from) == 1 && from[0] == "*") {
+		for _, s := range from {
+			if !states[s] {
+				return nil, fmt.Errorf("from: %q is not one of the states", s)
+			}
+		}
+		tr.From = from
+	}
+	to, ok := m["to"].(string)
+	if !ok || !states[to] {
+		return nil, fmt.Errorf("to must be one of the states")
+	}
+	tr.To = to
+	if contains(tr.From, to) {
+		// The machine never moves to the state it is in.
+		return nil, fmt.Errorf("from includes %q, the state it goes to", to)
+	}
+	if v, ok := m["when"]; ok {
+		if tr.When, ok = v.(string); !ok || strings.TrimSpace(tr.When) == "" {
+			return nil, fmt.Errorf("when must be a CEL condition string")
+		}
+	}
+	if v, ok := m["after"]; ok {
+		d, err := durationValue(v)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("after must be a positive duration like \"15m\"")
+		}
+		tr.After = d
+	}
+	if tr.When == "" && tr.After == 0 {
+		return nil, fmt.Errorf("needs when, after or both")
+	}
+	if v, ok := m["do"]; ok {
+		if tr.Do, err = parseActions(v, l.reg); err != nil {
+			return nil, fmt.Errorf("do: %w", err)
+		}
+	}
+	return tr, nil
+}
+
 // CheckState validates a value for a state fact.
 func (f *Fact) CheckState(v any) error {
+	if f.Kind == SrcStateMachine {
+		return fmt.Errorf("%s is a state machine: only its transitions change it", f.Name)
+	}
 	if f.Kind != SrcState {
 		return fmt.Errorf("%s is not a state fact", f.Name)
 	}
@@ -446,12 +612,17 @@ func (l *loader) parseRule(t map[string]any) (*Rule, error) {
 		}
 		r.Name = s
 	}
-	w, ok := t["while"]
-	if !ok {
-		return nil, fmt.Errorf("while is required")
+	if v, ok := t["on"]; ok {
+		if r.On, ok = v.(string); !ok || r.On == "" {
+			return nil, fmt.Errorf("on must name an event fact")
+		}
 	}
-	if r.While, ok = w.(string); !ok || strings.TrimSpace(r.While) == "" {
-		return nil, fmt.Errorf("while must be a CEL condition string")
+	if w, ok := t["while"]; ok {
+		if r.While, ok = w.(string); !ok || strings.TrimSpace(r.While) == "" {
+			return nil, fmt.Errorf("while must be a CEL condition string")
+		}
+	} else if r.On == "" {
+		return nil, fmt.Errorf("while is required")
 	}
 	if v, ok := t["priority"]; ok {
 		i, ok := v.(int64)
@@ -489,6 +660,20 @@ func (l *loader) parseRule(t map[string]any) (*Rule, error) {
 			r.Outputs[k] = v
 		}
 	}
+	if r.On != "" {
+		// An occurrence has no duration: there is nothing to hold and
+		// nothing to undo.
+		switch {
+		case r.Hold != "" || r.Linger > 0:
+			return nil, fmt.Errorf("a rule with on cannot have hold or linger")
+		case len(r.Exit) > 0:
+			return nil, fmt.Errorf("a rule with on runs enter actions only; it cannot have exit")
+		case len(r.Outputs) > 0:
+			return nil, fmt.Errorf("a rule with on runs actions only; it cannot hold outputs (%s)", strings.Join(sortedKeys(r.Outputs), ", "))
+		case len(r.Enter) == 0:
+			return nil, fmt.Errorf("a rule with on needs enter actions")
+		}
+	}
 	return r, nil
 }
 
@@ -517,18 +702,43 @@ func (c *Config) validate(reg *Registry) error {
 			}
 			names[r.Name] = true
 		}
-		for _, a := range append(append([]Action{}, r.Enter...), r.Exit...) {
-			for fact, v := range a.Set {
-				f, ok := c.Facts[fact]
-				if !ok {
-					return fmt.Errorf("rule %s: set: no fact named %s", r.Name, fact)
-				}
-				if cv, err := value.Coerce(v, f.Type); err == nil {
-					v = cv
-				}
-				if err := f.CheckState(v); err != nil {
-					return fmt.Errorf("rule %s: set: %w", r.Name, err)
-				}
+		if err := c.checkSets(append(append([]Action{}, r.Enter...), r.Exit...)); err != nil {
+			return fmt.Errorf("rule %s: %w", r.Name, err)
+		}
+		if r.On != "" {
+			f, ok := c.Facts[r.On]
+			switch {
+			case !ok:
+				return fmt.Errorf("rule %s: on: no fact named %s", r.Name, r.On)
+			case !f.Event:
+				return fmt.Errorf("rule %s: on: %s is not an event fact (give it event = true)", r.Name, r.On)
+			}
+		}
+	}
+	for _, name := range c.FactOrder {
+		for i, tr := range c.Facts[name].Transitions {
+			if err := c.checkSets(tr.Do); err != nil {
+				return fmt.Errorf("fact %s: transition %d: %w", name, i+1, err)
+			}
+		}
+	}
+	return nil
+}
+
+// checkSets checks that set actions write state facts with allowed values.
+func (c *Config) checkSets(actions []Action) error {
+	for _, a := range actions {
+		for _, fact := range sortedKeys(a.Set) {
+			v := a.Set[fact]
+			f, ok := c.Facts[fact]
+			if !ok {
+				return fmt.Errorf("set: no fact named %s", fact)
+			}
+			if cv, err := value.Coerce(v, f.Type); err == nil {
+				v = cv
+			}
+			if err := f.CheckState(v); err != nil {
+				return fmt.Errorf("set: %w", err)
 			}
 		}
 	}
@@ -540,11 +750,12 @@ func contentHash(r *Rule, reg *Registry) string {
 	// still tells rules apart.
 	b, _ := json.Marshal(struct {
 		While   string
+		On      string `json:",omitempty"`
 		Hold    string `json:",omitempty"`
 		Outputs json.RawMessage
 		Enter   []json.RawMessage
 		Exit    []json.RawMessage
-	}{r.While, r.Hold, hashJSON(r.Outputs), hashActions(r.Enter, reg), hashActions(r.Exit, reg)})
+	}{r.While, r.On, r.Hold, hashJSON(r.Outputs), hashActions(r.Enter, reg), hashActions(r.Exit, reg)})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:4])
 }

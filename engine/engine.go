@@ -9,7 +9,8 @@
 // to it through Do, which runs a function on the engine goroutine and waits
 // for it.
 //
-// These methods may be called from any goroutine: Do, Wake and Resumed.
+// These methods may be called from any goroutine: Do, Wake, Resumed and
+// Batch (and the function Batch returns).
 //
 // These must run on the engine goroutine, so from any other goroutine wrap
 // them in Do: Ensure, EnsureNow, Release, Snapshot, Reload, SetConfigError,
@@ -20,7 +21,7 @@
 // applied with Do(func() { e.Reload(comp) }).
 //
 // Once Run has returned, Do runs nothing and returns false, and Wake,
-// Resumed and the emit functions of sources drop what they are given.
+// Resumed, Batch and the emit functions of sources drop what they are given.
 //
 // Plugin methods are called as follows (see package plugin):
 //
@@ -46,6 +47,7 @@ import (
 	"log/slog"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,6 +102,10 @@ type Engine struct {
 	settled  bool
 	settleBy time.Time
 	waiting  map[string]bool // facts whose source has not reported yet
+	// batches holds the open batches (see Batch) by id, with when each
+	// was opened; batchSeq numbers them.
+	batches  map[int]time.Time
+	batchSeq int
 
 	srcCtx    context.Context
 	srcCancel context.CancelFunc
@@ -112,7 +118,22 @@ type Engine struct {
 	tempSeq     int
 	lastSaved   []byte
 	configError string
+
+	// changes lists the fact changes since the last evaluation, and
+	// reasons other things that happened (a reload, say), for causes.
+	changes  []plugin.Cause
+	reasons  []string
+	lastEval time.Time
+	// machineStuck is set when a state machine reached its limit of
+	// transitions in one evaluation, so another evaluation is scheduled.
+	machineStuck bool
 }
+
+// maxChanges bounds the fact changes kept between two evaluations.
+const maxChanges = 256
+
+// maxCauses bounds the causes kept for one rule or transition.
+const maxCauses = 8
 
 // fact is a fact's runtime state.
 type fact struct {
@@ -131,6 +152,18 @@ type fact struct {
 	pending *pending
 	src     plugin.Source
 	lastSeq int64 // highest Update.Seq applied
+	// occurred counts occurrences of an event fact not yet evaluated.
+	occurred int
+	// transErr holds, per transition of a state machine, why its
+	// condition could not be evaluated last time; "" when it could.
+	transErr []string
+	// steps counts the transitions a state machine took in the current
+	// evaluation, so it cannot go round in a loop; -1 before its first.
+	steps int
+	// entered stands in for Changed in timed transitions while a state
+	// machine has not been seen to change: it is when it was first
+	// evaluated.
+	entered time.Time
 }
 
 type pending struct {
@@ -154,6 +187,14 @@ type rule struct {
 	// yet, as opposed to a condition that cannot work.
 	Waiting bool
 	Temp    *temp
+	// Cause says why the rule last started or stopped matching (for a
+	// rule with on: why it last fired).
+	Cause []plugin.Cause
+	// lingerCause is the cause of the condition turning false, kept while
+	// the rule lingers.
+	lingerCause []plugin.Cause
+	// Fired is when a rule with on last ran its actions.
+	Fired time.Time
 }
 
 // New prepares an engine for a compiled config. Call Run to start it.
@@ -194,6 +235,14 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 		old, ok := oldFacts[name]
 		carry := ok && old.Has && old.Def.Kind == d.Kind
 		switch {
+		case carry && d.Kind == config.SrcStateMachine:
+			// A state machine keeps its state while the state exists.
+			if s, ok := old.Value.(string); ok && slices.Contains(d.States, s) {
+				f.Value, f.Has, f.Changed, f.Updated = s, true, old.Changed, old.Updated
+				f.entered = old.entered
+			} else {
+				e.initial(f)
+			}
 		case carry && d.Kind == config.SrcState:
 			// A state fact keeps its value as long as it is still allowed,
 			// even if the list of allowed values changed.
@@ -204,6 +253,9 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 			}
 		case carry && old.Def.SourceKey() == d.SourceKey() && old.Def.Type == d.Type && old.Def.Transform == d.Transform:
 			f.Value, f.Has, f.Provisional, f.Changed, f.Updated = old.Value, true, old.Provisional, old.Changed, old.Updated
+			if d.Event && old.Def.Event {
+				f.occurred = old.occurred
+			}
 		case carry && d.Rereadable():
 			// The definition changed: keep the old value as a guess until
 			// the new source reads, if it still fits.
@@ -225,8 +277,11 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 	e.rules = nil
 	for _, d := range comp.Rules {
 		r := &rule{Def: d}
-		if old, ok := prev[d.Name]; ok {
+		if old, ok := prev[d.Name]; ok && (d.On == "") == (old.Def.On == "") {
+			// A rule that became or stopped being one with on starts
+			// over (see Reload).
 			r.Matched, r.Since, r.FalseSince = old.Matched, old.Since, old.FalseSince
+			r.Cause, r.lingerCause, r.Fired = old.Cause, old.lingerCause, old.Fired
 		}
 		e.rules = append(e.rules, r)
 	}
@@ -308,14 +363,22 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 			e.settled = true
 			e.dirty = true
+			e.reasons = append(e.reasons, "whilst started")
 		}
-		if e.settled && (e.dirty || (!e.nextWake.IsZero() && !t.Before(e.nextWake))) {
+		batchEnd := e.batchDeadline(t)
+		if e.settled && batchEnd.IsZero() && (e.dirty || (!e.nextWake.IsZero() && !t.Before(e.nextWake))) {
 			e.dirty = false
 			e.Evaluate(t)
 		}
 		wake := e.nextWake
-		if !e.settled {
+		switch {
+		case !e.settled:
 			wake = e.settleBy
+		case !batchEnd.IsZero():
+			// Nothing is evaluated until the batch ends or runs out of
+			// time; wake for the latter rather than for a wake-up that
+			// has to wait anyway.
+			wake = batchEnd
 		}
 		if !timer.Stop() {
 			select {
@@ -428,6 +491,65 @@ func (e *Engine) RefreshAll() {
 	e.dirty = true
 }
 
+// maxBatch is how long an open batch may hold back evaluation.
+const maxBatch = time.Second
+
+// Batch holds back evaluation until end is called, so that updates which
+// belong together are evaluated together: rules never see some of them
+// without the others. It may be called from any goroutine.
+//
+// Updates count as part of the batch when their emit is called after Batch
+// and before end, from the same goroutine: everything goes through one
+// queue in order. A source that answers an event by starting a read of its
+// own reports that value later, outside the batch.
+//
+// end may be called more than once; only the first call counts. A batch
+// left open longer than a second is ignored, with a warning, so a forgotten
+// end cannot stop the engine. Evaluate itself ignores batches, so a direct
+// call (EnsureNow makes one) evaluates at once. Once Run has returned, Batch
+// and end do nothing.
+func (e *Engine) Batch() (end func()) {
+	var id int
+	e.post(func() {
+		e.batchSeq++
+		id = e.batchSeq
+		if e.batches == nil {
+			e.batches = map[int]time.Time{}
+		}
+		e.batches[id] = now()
+	})
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			// id is only read on the engine goroutine, after the
+			// function above set it: the queue keeps them in order.
+			e.post(func() {
+				// The updates in the batch marked the engine dirty
+				// already; with none, nothing needs evaluating.
+				delete(e.batches, id)
+			})
+		})
+	}
+}
+
+// batchDeadline returns when the oldest open batch runs out of time, or zero
+// when no batch holds back evaluation at t. Batches that ran out are dropped.
+func (e *Engine) batchDeadline(t time.Time) time.Time {
+	var first time.Time
+	for id, opened := range e.batches {
+		end := opened.Add(maxBatch)
+		if !t.Before(end) {
+			slog.Warn("a batch of updates was not ended within a second; evaluating anyway", "batch", id)
+			delete(e.batches, id)
+			continue
+		}
+		if first.IsZero() || end.Before(first) {
+			first = end
+		}
+	}
+	return first
+}
+
 // Wake marks the engine for evaluation on the next loop iteration. It may be
 // called from any goroutine.
 func (e *Engine) Wake() { e.post(func() { e.dirty = true }) }
@@ -472,8 +594,35 @@ func (e *Engine) Apply(u plugin.Update, t time.Time) {
 		e.dirty = true
 		return
 	}
+	if f.Err != "" && !f.Def.Event && f.Has && value.Equal(f.Value, v) {
+		// A changed value records its change itself.
+		e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(v), Reason: "read again after an error"})
+	}
 	f.Err = ""
+	if f.Def.Event {
+		e.occur(f, v, t)
+		return
+	}
 	e.offer(f, v, t)
+}
+
+// occur records an occurrence of an event fact: it counts even when the
+// value is the same as before.
+func (e *Engine) occur(f *fact, v any, t time.Time) {
+	f.Value, f.Has, f.Provisional = v, true, false
+	f.Changed, f.Updated = t, t
+	f.occurred++
+	e.dirty = true
+	e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(v), Event: true})
+	slog.Info("event", "fact", f.Def.Name, "value", value.Format(v))
+}
+
+// note records a change, for the causes of the next evaluation.
+func (e *Engine) note(c plugin.Cause) {
+	if len(e.changes) >= maxChanges {
+		e.changes = slices.Delete(e.changes, 0, len(e.changes)-maxChanges+1)
+	}
+	e.changes = append(e.changes, c)
 }
 
 // convert applies a fact's transform and declared type to a raw value.
@@ -503,6 +652,7 @@ func (e *Engine) offer(f *fact, v any, t time.Time) {
 		if f.Provisional {
 			f.Provisional = false
 			e.dirty = true
+			e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(v), Reason: "confirmed"})
 		}
 		return
 	}
@@ -526,18 +676,25 @@ func (e *Engine) offer(f *fact, v any, t time.Time) {
 }
 
 // set stores a value and records the change.
-func (e *Engine) set(f *fact, v any, t time.Time) bool {
+func (e *Engine) set(f *fact, v any, t time.Time) bool { return e.setBy(f, v, t, "") }
+
+// setBy is set for a change made by something other than the fact's source,
+// named in by (see plugin.Cause.By).
+func (e *Engine) setBy(f *fact, v any, t time.Time, by string) bool {
 	f.pending = nil
 	if f.Has && value.Equal(f.Value, v) {
 		f.Provisional = false
 		return false
 	}
+	c := plugin.Cause{Fact: f.Def.Name, To: fmtCause(v), By: by}
 	if f.Has && !f.Provisional {
 		f.Changed = t
+		c.From = fmtCause(f.Value)
 		slog.Info("fact changed", "fact", f.Def.Name, "from", value.Format(f.Value), "to", value.Format(v))
 	} else {
 		slog.Info("fact read", "fact", f.Def.Name, "value", value.Format(v))
 	}
+	e.note(c)
 	f.Value, f.Has, f.Provisional = v, true, false
 	e.dirty = true
 	return true
@@ -573,13 +730,20 @@ func (e *Engine) Evaluate(t time.Time) {
 		if f.pending != nil && !t.Before(f.pending.due) {
 			e.set(f, f.pending.value, t)
 		}
+		f.steps = -1
 	}
+	e.machineStuck = false
+	fired := false
 	for pass := 0; ; pass++ {
-		e.computeExprFacts(t)
+		changed := e.computeDerived(t)
 		var exits, enters []*rule
 		vars := e.vars()
 		ctx := e.ctx(t)
 		for _, r := range e.allRules() {
+			if r.Def.On != "" {
+				continue // runs per occurrence, below
+			}
+			wasLingering := !r.FalseSince.IsZero()
 			m, err := r.Def.While.EvalBool(vars, ctx)
 			inputs := r.Def.While.Facts
 			r.Waiting, r.Holding = false, false
@@ -623,43 +787,127 @@ func (e *Engine) Evaluate(t time.Time) {
 				m = r.linger(m, t)
 			}
 			if m == r.Matched {
+				switch {
+				case !wasLingering && !r.FalseSince.IsZero():
+					// The condition turned false; remember why, for when
+					// the linger ends.
+					r.lingerCause = e.causesFor(r, t)
+				case r.FalseSince.IsZero():
+					r.lingerCause = nil
+				}
 				continue
 			}
+			cause := e.causesFor(r, t)
+			if !m && wasLingering {
+				cause = capCauses(append(slices.Clone(r.lingerCause), plugin.Cause{Reason: fmt.Sprintf("linger of %s ended", r.Def.Linger)}))
+			}
+			r.lingerCause = nil
+			r.Cause = cause
 			r.Matched, r.Since, r.FalseSince = m, t, time.Time{}
 			if m {
-				slog.Info("rule matches", "rule", r.Def.Name)
+				slog.Info("rule matches", "rule", r.Def.Name, "cause", causeText(cause))
 				enters = append(enters, r)
 			} else {
-				slog.Info("rule no longer matches", "rule", r.Def.Name)
+				slog.Info("rule no longer matches", "rule", r.Def.Name, "cause", causeText(cause))
 				exits = append(exits, r)
 			}
 		}
-		changed := false
 		for _, r := range exits {
-			changed = e.runActions(r, "exit", r.Def.Exit, t) || changed
+			changed = e.runActions(r.Def.Name, "exit", r.Def.Exit, r.Cause, "rule "+r.Def.Name, t) || changed
 		}
 		for _, r := range enters {
-			changed = e.runActions(r, "enter", r.Def.Enter, t) || changed
+			changed = e.runActions(r.Def.Name, "enter", r.Def.Enter, r.Cause, "rule "+r.Def.Name, t) || changed
+		}
+		if !changed && !fired {
+			// Rules with on see the state once set actions have
+			// settled; their own set actions may start another pass.
+			fired = true
+			changed = e.fireOn(vars, ctx, t)
 		}
 		if !changed {
 			break
 		}
 		if pass+1 >= maxPasses {
 			slog.Error("set actions keep changing state; stopping this evaluation", "passes", maxPasses)
+			if !fired {
+				e.computeDerived(t)
+				e.fireOn(e.vars(), ctx, t)
+			}
 			break
 		}
 	}
 	e.reconcile()
 	e.dropFinishedTemps(t)
+	for _, f := range e.facts {
+		f.occurred = 0
+	}
+	e.changes, e.reasons, e.lastEval = nil, nil, t
 	e.save(false)
 	e.schedule(t)
 }
 
-func (e *Engine) computeExprFacts(t time.Time) {
-	vars := e.vars()
+// fireOn runs the rules with on whose event occurred since the last
+// evaluation and whose condition holds. Occurrences that arrived together
+// fire such a rule once.
+func (e *Engine) fireOn(vars map[string]any, ctx *expr.Context, t time.Time) bool {
+	changed := false
+	for _, r := range e.rules {
+		if r.Def.On == "" {
+			continue
+		}
+		f := e.facts[r.Def.On]
+		if f == nil || f.occurred == 0 {
+			if r.Waiting && e.missingInput(r.Def.While.Facts) == "" && e.provisionalInput(r.Def.While.Facts) == "" {
+				// It only waited for inputs, which have been read since.
+				r.Err, r.Waiting = "", false
+			}
+			continue
+		}
+		m, err := r.Def.While.EvalBool(vars, ctx)
+		r.Waiting = false
+		if p := e.provisionalInput(r.Def.While.Facts); p != "" && err == nil {
+			err = fmt.Errorf("waiting for a first reading of %s", p)
+			r.Waiting = true
+		} else if p := cmp.Or(e.missingInput(r.Def.While.Facts), e.provisionalInput(r.Def.While.Facts)); p != "" && err != nil {
+			err = fmt.Errorf("waiting for a first reading of %s", p)
+			r.Waiting = true
+		}
+		if err != nil {
+			r.Err = err.Error()
+			slog.Warn("ignoring an occurrence: cannot evaluate the rule's condition", "rule", r.Def.Name, "on", r.Def.On, "error", err)
+			continue
+		}
+		r.Err = ""
+		if !m {
+			continue
+		}
+		r.Fired = t
+		r.Cause = e.causesFor(r, t)
+		slog.Info("rule fires", "rule", r.Def.Name, "on", r.Def.On, "occurrences", f.occurred, "cause", causeText(r.Cause))
+		changed = e.runActions(r.Def.Name, "enter", r.Def.Enter, r.Cause, "rule "+r.Def.Name, t) || changed
+	}
+	return changed
+}
+
+// computeDerived computes expr facts and steps state machines, in
+// dependency order. It reports whether a transition's set actions changed
+// state; when one does, it starts over, so that everything computed before
+// sees the new state. That ends, since each machine takes a bounded number
+// of transitions per evaluation.
+func (e *Engine) computeDerived(t time.Time) bool {
 	ctx := e.ctx(t)
+	changed := false
+again:
+	vars := e.vars()
 	for _, name := range e.comp.ExprOrder {
 		f := e.facts[name]
+		if f.Def.Kind == config.SrcStateMachine {
+			if e.stepMachine(f, vars, ctx, t) {
+				changed = true
+				goto again
+			}
+			continue
+		}
 		out, err := f.Def.Prog.Eval(vars, ctx)
 		if err == nil {
 			out, err = value.Coerce(out, f.Def.Type)
@@ -682,6 +930,217 @@ func (e *Engine) computeExprFacts(t time.Time) {
 		f.Provisional = f.Provisional || guess
 		vars[name] = f.Value
 	}
+	return changed
+}
+
+// stepMachine takes the transitions of a state machine whose conditions
+// hold, one after another, and reports whether their set actions changed
+// state; it stops at the first transition that does. A machine takes at most as many transitions in one evaluation as it
+// has states, so transitions whose conditions keep holding cannot loop
+// forever; it then goes on at the next tick.
+func (e *Engine) stepMachine(f *fact, vars map[string]any, ctx *expr.Context, t time.Time) bool {
+	name := f.Def.Name
+	if !f.Has {
+		f.Value, f.Has = f.Def.Initial, true
+	}
+	if f.Changed.IsZero() && f.entered.IsZero() {
+		f.entered = t
+	}
+	if len(f.transErr) != len(f.Def.Trans) {
+		f.transErr = make([]string, len(f.Def.Trans))
+	}
+	if f.steps < 0 {
+		f.Err, f.steps = "", 0
+	}
+	changed := false
+	for {
+		state, _ := f.Value.(string)
+		var take *TransDef
+		for i, tr := range f.Def.Trans {
+			if !tr.leaves(state) {
+				continue
+			}
+			ok, err := e.transReady(f, tr, vars, ctx, t)
+			f.transErr[i] = ""
+			if err != nil {
+				f.transErr[i] = err.Error()
+			}
+			if ok {
+				take = tr
+				break
+			}
+		}
+		if take == nil {
+			vars[name] = f.Value
+			return changed
+		}
+		if f.steps >= len(f.Def.States) {
+			if f.Err == "" {
+				slog.Error("state machine keeps moving; it goes on at the next tick", "fact", name, "state", state, "transitions", f.steps)
+			}
+			f.Err = fmt.Sprintf("took %d transitions in one evaluation; stopped in %s until the next tick", f.steps, state)
+			e.machineStuck = true
+			vars[name] = f.Value
+			return changed
+		}
+		f.steps++
+		cause := e.transCause(f, take, state)
+		f.Value, f.Changed, f.Updated, f.Provisional = take.To, t, t, false
+		f.entered = time.Time{}
+		e.note(plugin.Cause{Fact: name, From: fmtCause(state), To: fmtCause(take.To), By: "transition"})
+		slog.Info("state machine moves", "fact", name, "from", state, "to", take.To, "cause", causeText(cause))
+		vars[name] = take.To
+		if len(take.Do) > 0 {
+			tname := name + ":" + state + "->" + take.To
+			if e.runActions(tname, "transition", take.Do, cause, "transition "+tname, t) {
+				// Set actions changed state facts: the caller computes
+				// everything again before this machine goes on.
+				return true
+			}
+		}
+	}
+}
+
+// inState is when a state machine entered its current state, as far as
+// whilst knows.
+func (f *fact) inState() time.Time {
+	if f.Changed.IsZero() {
+		return f.entered
+	}
+	return f.Changed
+}
+
+// transReady reports whether a transition can be taken now. A condition
+// that reads a guess, or cannot be evaluated, does not hold.
+func (e *Engine) transReady(f *fact, tr *TransDef, vars map[string]any, ctx *expr.Context, t time.Time) (bool, error) {
+	if tr.After > 0 && t.Before(f.inState().Add(tr.After)) {
+		return false, nil
+	}
+	if tr.When == nil {
+		return true, nil
+	}
+	if p := e.provisionalInput(tr.When.Facts); p != "" {
+		return false, fmt.Errorf("waiting for a first reading of %s", p)
+	}
+	ok, err := tr.When.EvalBool(vars, ctx)
+	if err != nil {
+		if p := e.missingInput(tr.When.Facts); p != "" {
+			return false, fmt.Errorf("waiting for a first reading of %s", p)
+		}
+		return false, err
+	}
+	return ok, nil
+}
+
+// transCause is why a transition is taken now: the changes among what its
+// condition depends on, and for a timed one, the time spent in the state.
+func (e *Engine) transCause(f *fact, tr *TransDef, state string) []plugin.Cause {
+	var out []plugin.Cause
+	for _, c := range e.changes {
+		if tr.Inputs[c.Fact] && c.Fact != f.Def.Name {
+			out = append(out, c)
+		}
+	}
+	if tr.After > 0 {
+		out = append(out, plugin.Cause{Reason: fmt.Sprintf("in %s for %s", state, tr.After)})
+	}
+	return capCauses(out)
+}
+
+// causesFor is why a rule changes now: the changes among the facts it
+// depends on or, failing that, time passing or something else that happened.
+func (e *Engine) causesFor(r *rule, t time.Time) []plugin.Cause {
+	var out []plugin.Cause
+	for _, c := range e.changes {
+		if r.Def.Inputs[c.Fact] {
+			out = append(out, c)
+		}
+	}
+	if len(out) > 0 {
+		return capCauses(out)
+	}
+	ticks := false
+	for _, p := range e.programsOf(r) {
+		ticks = ticks || p.Ticks
+		if e.lastEval.IsZero() {
+			continue
+		}
+		for _, th := range p.Thresholds {
+			f := e.facts[th.Fact]
+			if f == nil || f.Changed.IsZero() {
+				continue
+			}
+			at := f.Changed.Add(th.After)
+			if at.After(e.lastEval) && !at.After(t) {
+				out = append(out, plugin.Cause{Reason: fmt.Sprintf("since('%s') passed %s", th.Fact, th.After)})
+			}
+		}
+	}
+	if r.Temp != nil && r.Temp.finished(t) {
+		out = append(out, plugin.Cause{Reason: "temporary rule ended"})
+	}
+	if len(out) == 0 && ticks {
+		out = append(out, plugin.Cause{Reason: "the time of day"})
+	}
+	if len(out) == 0 {
+		for _, s := range e.reasons {
+			out = append(out, plugin.Cause{Reason: s})
+		}
+	}
+	return capCauses(out)
+}
+
+// programsOf lists the programs a rule's state depends on: its conditions
+// and those of the expr facts and state machines it reads.
+func (e *Engine) programsOf(r *rule) []*expr.Program {
+	progs := []*expr.Program{r.Def.While}
+	if r.Def.Hold != nil {
+		progs = append(progs, r.Def.Hold)
+	}
+	for n := range r.Def.Inputs {
+		f := e.facts[n]
+		if f == nil {
+			continue
+		}
+		if f.Def.Prog != nil {
+			progs = append(progs, f.Def.Prog)
+		}
+		for _, tr := range f.Def.Trans {
+			if tr.When != nil {
+				progs = append(progs, tr.When)
+			}
+		}
+	}
+	return progs
+}
+
+// maxCauseValue bounds a value's length in a cause (a list fact can be long).
+const maxCauseValue = 80
+
+// fmtCause formats a value for a cause, shortened past maxCauseValue.
+func fmtCause(v any) string {
+	s := value.Format(v)
+	if r := []rune(s); len(r) > maxCauseValue {
+		s = string(r[:maxCauseValue-3]) + "..."
+	}
+	return s
+}
+
+// capCauses keeps the last maxCauses causes.
+func capCauses(c []plugin.Cause) []plugin.Cause {
+	if len(c) > maxCauses {
+		c = c[len(c)-maxCauses:]
+	}
+	return c
+}
+
+// causeText joins causes for a log line.
+func causeText(c []plugin.Cause) string {
+	parts := make([]string, len(c))
+	for i, x := range c {
+		parts[i] = x.String()
+	}
+	return strings.Join(parts, "; ")
 }
 
 // provisionalInput returns the first of the named facts whose value is
@@ -708,7 +1167,10 @@ func (e *Engine) missingInput(names []string) string {
 
 func (e *Engine) anyProvisional(names []string) bool { return e.provisionalInput(names) != "" }
 
-func (e *Engine) runActions(r *rule, event string, actions []config.Action, t time.Time) bool {
+// runActions applies set actions (by names who did it, for causes) and
+// hands the others to the runner as one batch named rule. It reports
+// whether a set action changed state.
+func (e *Engine) runActions(rule, event string, actions []config.Action, cause []plugin.Cause, by string, t time.Time) bool {
 	changed := false
 	var others []config.Action
 	for _, a := range actions {
@@ -730,10 +1192,10 @@ func (e *Engine) runActions(r *rule, event string, actions []config.Action, t ti
 				if err != nil {
 					// Possible for exit actions of a rule that a reload
 					// removed, checked against the old config.
-					slog.Warn("ignoring set action", "rule", r.Def.Name, "fact", n, "error", err)
+					slog.Warn("ignoring set action", "rule", rule, "fact", n, "error", err)
 					continue
 				}
-				if e.set(f, v, t) {
+				if e.setBy(f, v, t, by) {
 					changed = true
 				}
 			}
@@ -742,7 +1204,11 @@ func (e *Engine) runActions(r *rule, event string, actions []config.Action, t ti
 		others = append(others, a)
 	}
 	if len(others) > 0 && e.deps.Actions != nil {
-		e.deps.Actions.Run(r.Def.Name, event, others)
+		if cr, ok := e.deps.Actions.(plugin.CauseRunner); ok {
+			cr.RunCause(rule, event, others, cause)
+		} else {
+			e.deps.Actions.Run(rule, event, others)
+		}
 	}
 	return changed
 }
@@ -811,9 +1277,29 @@ func (e *Engine) schedule(t time.Time) {
 	ticks := false
 	progs := make([]*expr.Program, 0, len(e.comp.ExprOrder)+len(e.rules)+len(e.temps))
 	for _, name := range e.comp.ExprOrder {
-		progs = append(progs, e.facts[name].Def.Prog)
+		if p := e.facts[name].Def.Prog; p != nil {
+			progs = append(progs, p)
+		}
+	}
+	for _, name := range e.comp.ExprOrder {
+		f := e.facts[name]
+		state, _ := f.Value.(string)
+		for _, tr := range f.Def.Trans {
+			if !tr.leaves(state) {
+				continue
+			}
+			if tr.When != nil {
+				progs = append(progs, tr.When)
+			}
+			if at := f.inState(); tr.After > 0 && !at.IsZero() {
+				consider(at.Add(tr.After))
+			}
+		}
 	}
 	for _, r := range e.allRules() {
+		if r.Def.On != "" {
+			continue // evaluated only when its event occurs
+		}
 		progs = append(progs, r.Def.While)
 		if r.Def.Hold != nil {
 			progs = append(progs, r.Def.Hold)
@@ -846,6 +1332,9 @@ func (e *Engine) schedule(t time.Time) {
 	}
 	if e.outputErr {
 		consider(t.Add(retryAfter))
+	}
+	if e.machineStuck {
+		consider(t.Add(e.comp.Config.Tick))
 	}
 	e.nextWake = next
 }

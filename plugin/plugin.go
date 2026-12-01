@@ -106,9 +106,8 @@ type Item struct {
 // Output is one output type, named by the rule key that configures it.
 type Output interface {
 	// Name is the rule key, such as "lock". It must be unique among the
-	// outputs and must not be a key that rules use themselves (name,
-	// while, hold, priority, linger, enter, exit); engine.Compile rejects
-	// such outputs. It may be called from any goroutine.
+	// outputs and must not be a key that rules use themselves (see
+	// config.RuleKeys); engine.Compile rejects such outputs. It may be called from any goroutine.
 	Name() string
 	// Parse validates a rule's value for this output. It is called on the
 	// goroutine that runs engine.Compile, on the goroutine that calls
@@ -143,6 +142,64 @@ type Runner interface {
 	// they are listed, and batches run in the order they were queued, so a
 	// rule's exit actions finish before the next rule's enter actions start.
 	Run(rule, event string, actions []config.Action)
+}
+
+// CauseRunner is a Runner that also wants to know why the actions run. When
+// the Runner given to the engine implements it, the engine calls RunCause
+// instead of Run, with the same threading rules.
+type CauseRunner interface {
+	Runner
+	// RunCause is Run with the causes of the change that led to the
+	// actions (see Cause); cause may be empty when none is known.
+	RunCause(rule, event string, actions []config.Action, cause []Cause)
+}
+
+// Cause is one reason a rule started or stopped matching, or a state
+// machine took a transition: a fact that changed, or something else, such
+// as time passing, described by Reason.
+type Cause struct {
+	// Fact names the fact that changed; empty for a cause that is not a
+	// fact change.
+	Fact string `json:"fact,omitempty"`
+	// From and To are the old and new values, formatted for people (see
+	// value.Format). From is empty when the fact had no value before (its
+	// first reading).
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
+	// Event is set for an occurrence of an event fact, which counts even
+	// when its value is the same as before.
+	Event bool `json:"event,omitempty"`
+	// By says what changed the fact when it was not its source:
+	// "transition" for a state machine's own move, "rule NAME" for a set
+	// action of a rule, "transition FACT:FROM->TO" for a set action of a
+	// transition.
+	By string `json:"by,omitempty"`
+	// Reason describes a cause that is not a fact change, such as
+	// "since('ac') passed 30m0s" or "linger of 1m0s ended".
+	Reason string `json:"reason,omitempty"`
+}
+
+// String describes the cause in one line, such as "ac: true -> false".
+func (c Cause) String() string {
+	if c.Fact == "" {
+		return c.Reason
+	}
+	var s string
+	switch {
+	case c.Event:
+		s = c.Fact + " occurred: " + c.To
+	case c.From == "":
+		s = c.Fact + " read: " + c.To
+	default:
+		s = c.Fact + ": " + c.From + " -> " + c.To
+	}
+	if c.By != "" {
+		s += " (by " + c.By + ")"
+	}
+	if c.Reason != "" {
+		s += " (" + c.Reason + ")"
+	}
+	return s
 }
 
 // Lifetimes ties temporary rules to the life of whoever asked for them, such

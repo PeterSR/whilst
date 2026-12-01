@@ -155,6 +155,9 @@ type Program struct {
 	Source string
 	// Facts lists the facts the expression reads, directly or through since().
 	Facts []string
+	// Values lists the facts whose value the expression reads, not only
+	// through since().
+	Values []string
 	// Thresholds lists recognised `since('x') < duration('...')` comparisons.
 	Thresholds []Threshold
 	// Ticks is true when the result can change with time in a way that is not
@@ -193,6 +196,7 @@ func (e *Env) Compile(src string, wantBool bool) (*Program, error) {
 
 func (p *Program) analyse(root celast.Expr) error {
 	facts := map[string]bool{}
+	values := map[string]bool{}
 	var sinceCalls, matched int
 	var problem error
 	thresholds := map[Threshold]bool{}
@@ -234,6 +238,7 @@ func (p *Program) analyse(root celast.Expr) error {
 			default:
 				if p.env.facts[n] {
 					facts[n] = true
+					values[n] = true
 				}
 			}
 		case celast.CallKind:
@@ -279,6 +284,10 @@ func (p *Program) analyse(root celast.Expr) error {
 		p.Facts = append(p.Facts, n)
 	}
 	sort.Strings(p.Facts)
+	for n := range values {
+		p.Values = append(p.Values, n)
+	}
+	sort.Strings(p.Values)
 	for t := range thresholds {
 		p.Thresholds = append(p.Thresholds, t)
 	}

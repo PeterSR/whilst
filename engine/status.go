@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"fmt"
 	"slices"
 	"sort"
 	"time"
 
+	"github.com/PeterSR/whilst/config"
 	"github.com/PeterSR/whilst/plugin"
 )
 
@@ -37,6 +39,21 @@ type FactStatus struct {
 	Error       string    `json:"error,omitempty"`
 	Pending     any       `json:"pending,omitempty"`
 	PendingDue  time.Time `json:"pending_due,omitzero"`
+	// Event is set for an event fact; Changed is then its last occurrence.
+	Event bool `json:"event,omitempty"`
+	// Transitions are a state machine's transitions.
+	Transitions []TransitionStatus `json:"transitions,omitempty"`
+}
+
+// TransitionStatus describes one transition of a state machine.
+type TransitionStatus struct {
+	// From lists the states it leaves; empty means any other state.
+	From  []string `json:"from,omitempty"`
+	To    string   `json:"to"`
+	When  string   `json:"when,omitempty"`
+	After string   `json:"after,omitempty"`
+	// Error says why its condition could not be evaluated last time.
+	Error string `json:"error,omitempty"`
 }
 
 // RuleStatus describes one rule.
@@ -44,7 +61,11 @@ type RuleStatus struct {
 	Name   string `json:"name"`
 	Origin string `json:"origin,omitempty"`
 	While  string `json:"while"`
-	Hold   string `json:"hold,omitempty"`
+	// On names the event fact of a rule that fires once per occurrence;
+	// Fired is when it last ran its actions.
+	On    string    `json:"on,omitempty"`
+	Fired time.Time `json:"fired,omitzero"`
+	Hold  string    `json:"hold,omitempty"`
 	// Holding is set while the rule matches only through hold.
 	Holding  bool           `json:"holding,omitempty"`
 	Priority int            `json:"priority"`
@@ -61,6 +82,9 @@ type RuleStatus struct {
 	// turned false.
 	LingerUntil time.Time `json:"linger_until,omitzero"`
 	Attached    bool      `json:"attached,omitempty"`
+	// Cause says why the rule last started or stopped matching (for a
+	// rule with on: why it last fired), when known.
+	Cause []plugin.Cause `json:"cause,omitempty"`
 }
 
 // OutputStatus describes one output.
@@ -99,12 +123,27 @@ func (e *Engine) Snapshot() Status {
 		if f.pending != nil {
 			fs.Pending, fs.PendingDue = f.pending.value, f.pending.due
 		}
+		fs.Event = f.Def.Event
+		if f.Def.Kind == config.SrcStateMachine {
+			fs.Source = fmt.Sprintf("state machine (%d transitions)", len(f.Def.Trans))
+		}
+		for i, tr := range f.Def.Trans {
+			ts := TransitionStatus{From: tr.From, To: tr.To, When: tr.Transition.When}
+			if tr.After > 0 {
+				ts.After = tr.After.String()
+			}
+			if i < len(f.transErr) {
+				ts.Error = f.transErr[i]
+			}
+			fs.Transitions = append(fs.Transitions, ts)
+		}
 		s.Facts = append(s.Facts, fs)
 	}
 	for _, r := range e.allRules() {
 		rs := RuleStatus{
 			Name: r.Def.Name, Origin: r.Def.Origin, While: r.Def.While.Source, Priority: r.Def.Priority,
 			Matched: r.Matched, Since: r.Since, Error: r.Err, Facts: r.Def.While.Facts,
+			On: r.Def.On, Fired: r.Fired, Cause: r.Cause,
 		}
 		if r.Def.Hold != nil {
 			rs.Hold = r.Def.Hold.Source

@@ -73,6 +73,7 @@ func (e *Engine) compileTemp(id string, spec TempSpec) (*rule, error) {
 	}
 	d.Origin = "command line"
 	d.Priority = tempPriority
+	d.Inputs = e.comp.inputs(d.While)
 	return &rule{Def: d, Temp: &temp{ID: id, Spec: spec, Until: spec.Until}}, nil
 }
 
@@ -108,6 +109,7 @@ func (e *Engine) Ensure(spec TempSpec, sender string) (string, error) {
 					slog.Info("caller exited; dropping temporary rule", "rule", r.Def.Name)
 					tmp.gone = true
 					e.dirty = true
+					e.reasons = append(e.reasons, "the caller of "+r.Def.Name+" exited")
 				}
 			})
 		})
@@ -123,6 +125,7 @@ func (e *Engine) Ensure(spec TempSpec, sender string) (string, error) {
 	e.temps = append(e.temps, r)
 	slog.Info("added temporary rule", "rule", r.Def.Name, "while", r.Def.While.Source, "until", spec.Until)
 	e.dirty = true
+	e.reasons = append(e.reasons, "temporary rule "+r.Def.Name+" added")
 	return id, nil
 }
 
@@ -196,6 +199,7 @@ func (e *Engine) Release(id string) int {
 	}
 	if n > 0 {
 		e.dirty = true
+		e.reasons = append(e.reasons, "temporary rule released")
 	}
 	return n
 }

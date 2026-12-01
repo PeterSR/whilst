@@ -48,7 +48,7 @@ func TestParseErrors(t *testing.T) {
 // Messages list the registered kinds first, then the core's own.
 func TestKindsInMessages(t *testing.T) {
 	_, err := parse("[fact.x]\n")
-	if err == nil || !strings.HasSuffix(err.Error(), "needs a source: one of dbus, dbus_signal, command, expr, state") {
+	if err == nil || !strings.HasSuffix(err.Error(), "needs a source: one of dbus, dbus_signal, command, expr, state, state_machine") {
 		t.Errorf("no source: %v", err)
 	}
 	_, err = parse("[[rule]]\nwhile = \"true\"\nenter = [{ bogus = 1 }]\n")
@@ -59,7 +59,7 @@ func TestKindsInMessages(t *testing.T) {
 	if err == nil || !strings.HasSuffix(err.Error(), `include "preset:nope": no such preset (have: upower)`) {
 		t.Errorf("no preset: %v", err)
 	}
-	if _, err := config.Parse("[fact.x]\ncommand = \"a\"\n", nil); err == nil || !strings.HasSuffix(err.Error(), "needs a source: one of expr, state") {
+	if _, err := config.Parse("[fact.x]\ncommand = \"a\"\n", nil); err == nil || !strings.HasSuffix(err.Error(), "needs a source: one of expr, state, state_machine") {
 		t.Errorf("without a registry: %v", err)
 	}
 }
