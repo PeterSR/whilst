@@ -577,3 +577,22 @@ func TestStaleSourceErrorClearedAfterReload(t *testing.T) {
 		t.Fatalf("error = %q", f.Error)
 	}
 }
+
+func TestExprSinceAcrossInputReload(t *testing.T) {
+	src := func(cmd string) string {
+		return "[fact.a]\ncommand = '" + cmd + "'\ntype = 'int'\n[fact.e]\nexpr = 'a > 5'\ntype = 'bool'\n"
+	}
+	e := engine.New(compileSharing(t, src("r")), engine.Deps{})
+	e.Apply(plugin.Update{Fact: "a", Value: int64(1)}, auditT0)
+	e.Evaluate(auditT0)
+	t1 := auditT0.Add(time.Minute)
+	e.Reload(compileSharing(t, src("r2")))
+	e.Evaluate(t1)
+	t2 := t1.Add(time.Minute)
+	e.Apply(plugin.Update{Fact: "a", Value: int64(9)}, t2)
+	e.Evaluate(t2)
+	a, x := sharedFact(t, e, "a"), sharedFact(t, e, "e")
+	if !x.Changed.Equal(a.Changed) {
+		t.Errorf("e.changed=%v but a.changed=%v", x.Changed, a.Changed)
+	}
+}

@@ -289,7 +289,8 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 			}
 		case carry && old.Def.SourceKey() == d.SourceKey() && old.Def.Type == d.Type && old.Def.Transform == d.Transform:
 			f.Value, f.Has, f.Provisional, f.Changed, f.Updated = old.Value, true, old.Provisional, old.Changed, old.Updated
-			f.real = old.real
+			// A derived fact's flag follows its inputs, so it is not carried.
+			f.real = old.real && d.Kind != config.SrcExpr
 			if d.Event && old.Def.Event {
 				f.occurred = old.occurred
 			}
