@@ -5,7 +5,6 @@ package expr
 
 import (
 	"fmt"
-	"regexp"
 	"sort"
 	"time"
 
@@ -16,41 +15,21 @@ import (
 	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/common/types/traits"
 
+	"github.com/PeterSR/whilst/ident"
 	"github.com/PeterSR/whilst/value"
 )
 
 // ClockVars lists the clock variables available in every expression. They
 // are evaluated in local time; weekday is 1 for Monday through 7 for Sunday.
 // It returns a new slice on every call.
-func ClockVars() []string { return []string{"now", "hour", "minute", "weekday"} }
+func ClockVars() []string { return ident.ClockVars() }
 
 // IsReserved reports whether name is reserved, so it cannot be used as a
-// fact name: the clock variables, value (the input of a transform), the
-// functions since, duration and timestamp, and CEL's keywords and literals.
-func IsReserved(name string) bool { return reserved[name] }
-
-var reserved = map[string]bool{
-	"now": true, "hour": true, "minute": true, "weekday": true, "value": true,
-	"since": true, "duration": true, "timestamp": true,
-	// CEL keywords and literals.
-	"true": true, "false": true, "null": true, "in": true, "as": true, "break": true,
-	"const": true, "continue": true, "else": true, "for": true, "function": true,
-	"if": true, "import": true, "let": true, "loop": true, "package": true,
-	"namespace": true, "return": true, "var": true, "void": true, "while": true,
-}
-
-var identRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+// fact name (see ident.IsReserved).
+func IsReserved(name string) bool { return ident.IsReserved(name) }
 
 // ValidName reports whether name can be used as a fact name.
-func ValidName(name string) error {
-	if !identRe.MatchString(name) {
-		return fmt.Errorf("%q is not a valid name (letters, digits and _, not starting with a digit)", name)
-	}
-	if reserved[name] {
-		return fmt.Errorf("%q is a reserved name", name)
-	}
-	return nil
-}
+func ValidName(name string) error { return ident.Valid(name) }
 
 // Never is what since() returns for a fact that has not changed while whilst
 // was watching it: long enough ago that every "within the last X" test fails.

@@ -111,3 +111,25 @@ func TestCoreStaysPortable(t *testing.T) {
 		t.Fatal("go list returned no packages")
 	}
 }
+
+// Packages an application's light paths may import (a command-line client
+// that reads the config, say) must not load the expression language, whose
+// packages are large and do work when they are initialised.
+func TestConfigWithoutCEL(t *testing.T) {
+	gobin, ok := goBinary()
+	if !ok {
+		t.Skip("cannot find the go command")
+	}
+	light := []string{"./config", "./plugin", "./value", "./ident"}
+	cmd := exec.Command(gobin, append([]string{"list", "-deps"}, light...)...)
+	cmd.Dir = filepath.Join("..", "..")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list: %v", err)
+	}
+	for _, p := range strings.Fields(string(out)) {
+		if strings.HasPrefix(p, "cel.dev/") || strings.HasSuffix(p, "/whilst/expr") {
+			t.Errorf("%s depend on %s", strings.Join(light, ", "), p)
+		}
+	}
+}

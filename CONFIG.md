@@ -22,6 +22,8 @@ settle  = "3s"                           # optional, main file only
 - `tick`: how often expressions that use the clock in a way the engine cannot schedule exactly (see [Time](#time)) are re-evaluated. Default `"30s"`.
 - `settle`: how long the engine waits at start for every fact source to report before the first evaluation. Default `"3s"`.
 
+An application may add top-level tables of its own (such as `[resource.NAME]`), which its own documentation describes. They follow the same merge rules as facts: any file, included ones and presets too, may contribute, and a name given twice is an error.
+
 Durations are Go duration strings and always need a unit: `"500ms"`, `"30s"`, `"5m"`, `"1h30m"`.
 
 ## Facts

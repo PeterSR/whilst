@@ -7,7 +7,8 @@ import (
 )
 
 // Registry holds what an application adds to the config language: the fact
-// source kinds and action kinds it implements, and where presets come from.
+// source kinds and action kinds it implements, its own top-level tables and
+// checks, and where presets come from.
 // The core itself only knows expr, state and state_machine facts and the set
 // action.
 //
@@ -22,6 +23,8 @@ type Registry struct {
 
 	facts   []*FactKind
 	actions []*ActionKind
+	tables  []*TableKind
+	checks  []func(*Config) error
 }
 
 // Messages lets an application word a few config errors in its own terms.

@@ -74,6 +74,32 @@ The interfaces an application implements are in package `plugin`:
 | `Runner` | Runs a rule's enter or exit actions, in order. `set` actions are handled by the engine. A runner that also implements `CauseRunner` receives the causes. |
 | `Lifetimes` | Tells the engine when the holder of a temporary rule has gone. |
 
+### The application's own config
+
+An application can keep its own settings in the same file, beside `[fact.*]` and `[[rule]]`, by registering top-level tables. They are read from included files and presets too, and every key in them is checked by the application's parser:
+
+```go
+reg.AddTable(config.TableKind{
+	Name:  "resource",             // [resource.NAME]
+	Shape: config.NamedTables,     // or OneTable ([root]) or TableArray ([[job]])
+	Parse: func(name string, t map[string]any) (any, error) { return parseResource(name, t) },
+})
+reg.AddCheck(func(c *config.Config) error {
+	// Runs on every load once all files are read: check tables against
+	// each other, and declare the facts the application pushes itself.
+	for _, e := range c.Table("resource") {
+		if _, err := c.AddFact(e.Name+"_in_use", map[string]any{"pushed": e.Name, "type": "int"}); err != nil {
+			return err
+		}
+	}
+	return nil
+})
+```
+
+A name given twice across files is an error, as for facts, and a table set in two files is too. The parsed values are in `cfg.Tables` (`cfg.Table("resource")`, `cfg.TableValue("resource", "pg")`), and a reload carries them in the new `Compiled.Config`. A fact added with `AddFact` is parsed like one in a file, so its kind (here an application kind `pushed`, whose source sends the values) must be registered.
+
+Packages `config`, `plugin`, `value` and `ident` do not load the expression language (CEL), so a light client can read the config types without it; `engine` and `expr` do.
+
 [example_test.go](example_test.go) is a complete small application, run as a test: a fact kind whose values the application pushes in over a channel, an output that prints what it holds, and a status read while the engine runs.
 
 `BootID` matters for persistence: rule state and output state are restored only when the saved boot id equals it, so with an empty `BootID` they are never restored, and rules start fresh (and run their enter actions again) after every restart.

@@ -23,7 +23,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"github.com/PeterSR/whilst/expr"
+	"github.com/PeterSR/whilst/ident"
 	"github.com/PeterSR/whilst/value"
 )
 
@@ -42,6 +42,11 @@ type Config struct {
 	// Settle is how long to wait at start for every source to report before
 	// the first evaluation.
 	Settle time.Duration
+	// Tables holds the application's own top-level tables (see
+	// Registry.AddTable), by table name.
+	Tables map[string][]TableEntry
+
+	reg *Registry
 }
 
 // The fact kinds the core implements itself. Every other kind is registered
@@ -162,6 +167,7 @@ func Empty(path string) *Config {
 // and action kinds in reg (which may be nil).
 func Load(path string, reg *Registry) (*Config, error) {
 	c := Empty(path)
+	c.reg = reg
 	l := &loader{cfg: c, reg: reg, seen: map[string]bool{}}
 	if err := l.file(path, true, 0); err != nil {
 		return nil, err
@@ -175,6 +181,7 @@ func Load(path string, reg *Registry) (*Config, error) {
 // Parse loads a config from a string, for tests.
 func Parse(src string, reg *Registry) (*Config, error) {
 	c := Empty("(inline)")
+	c.reg = reg
 	l := &loader{cfg: c, reg: reg, seen: map[string]bool{}}
 	var raw map[string]any
 	if _, err := toml.Decode(src, &raw); err != nil {
@@ -327,7 +334,13 @@ func (l *loader) doc(raw map[string]any, origin, dir string, top bool, depth int
 				l.cfg.Settle = d
 			}
 		default:
-			return fmt.Errorf("%s: unknown key %q (expected include, fact, rule, tick or settle)", origin, k)
+			if t := l.reg.table(k); t != nil {
+				if err := l.appTable(t, v, origin); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("%s: unknown key %q (expected %s)", origin, k, l.reg.expectedKeys())
 		}
 	}
 	return nil
@@ -337,7 +350,7 @@ func (l *loader) doc(raw map[string]any, origin, dir string, top bool, depth int
 var genericFactKeys = []string{"type", "initial", "transform", "debounce", "event"}
 
 func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
-	if err := expr.ValidName(name); err != nil {
+	if err := ident.Valid(name); err != nil {
 		return nil, err
 	}
 	f := &Fact{Name: name}
@@ -678,6 +691,13 @@ func (l *loader) parseRule(t map[string]any) (*Rule, error) {
 }
 
 func (c *Config) validate(reg *Registry) error {
+	if reg != nil {
+		for _, check := range reg.checks {
+			if err := check(c); err != nil {
+				return err
+			}
+		}
+	}
 	names := map[string]bool{}
 	for _, r := range c.Rules {
 		if strings.HasPrefix(r.Name, "ensure:") {
