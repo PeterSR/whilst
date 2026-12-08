@@ -120,6 +120,36 @@ expect = { matched = [] }
 	}
 }
 
+func TestImportSnapshotScenario(t *testing.T) {
+	comp, outs := compile(t, `
+[fact.press]
+import = "upstream"
+event = true
+[[rule]]
+name = "pressed"
+on = "press"
+enter = { notify = "pressed" }
+`)
+	sc, err := whilsttest.ParseScenario(`
+start = "2026-12-08T20:00:00Z"
+
+[[step]]
+import = { press = { value = "a", changed = "2026-12-08T19:59:57Z", snapshot = true } }
+expect = { actions = [] }
+
+[[step]]
+at = "1s"
+import = { press = { value = "a", changed = "2026-12-08T19:59:58Z" } }
+expect = { actions = ["pressed:enter:notify"] }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fails, err := sc.Run(comp, outs); err != nil || len(fails) > 0 {
+		t.Fatalf("scenario failures = %v, error = %v", fails, err)
+	}
+}
+
 const tripConfig = `
 [fact.ssid]
 type = "string"

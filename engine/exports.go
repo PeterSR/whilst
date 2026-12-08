@@ -3,10 +3,8 @@ package engine
 import (
 	"cmp"
 	"reflect"
-	"time"
 
 	"github.com/PeterSR/whilst/share"
-	"github.com/PeterSR/whilst/value"
 )
 
 // Exported describes a shared fact or rule. The alias lets applications
@@ -93,20 +91,5 @@ func copySharedValue(v any, leaf func(any) any) any {
 			return leaf(v)
 		}
 		return v
-	}
-}
-
-func normalizeImportLeaf(v any) any {
-	switch x := v.(type) {
-	case time.Time:
-		return x.UTC()
-	case time.Duration:
-		return value.Normalize(x)
-	case uint, uint8, uint16, uint32, uint64, uintptr:
-		return reflect.ValueOf(x).Uint()
-	case int, int8, int16, int32, int64:
-		return reflect.ValueOf(x).Int()
-	default:
-		return value.Normalize(v)
 	}
 }

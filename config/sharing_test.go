@@ -59,6 +59,7 @@ func TestSharingConfigErrors(t *testing.T) {
 		{"export scalar", `export = "x"`, "list of strings"},
 		{"unknown fact", `export = ["x"]`, "no fact named"},
 		{"unknown rule", `export = ["rule:x"]`, "no rule named"},
+		{"on rule", "export = ['rule:r']\n[fact.e]\nimport = 'app'\nevent = true\n[[rule]]\nname = 'r'\non = 'e'\nenter = { set = { s = 'a' } }\n[fact.s]\nstate = ['a', 'b']\n", "never matches"},
 		{"temporary rule", `export = ["rule:ensure:x"]`, "reserved for temporary rules"},
 		{"debounce", "[fact.x]\nimport = 'app'\ndebounce = '1s'", `unknown key "debounce"`},
 		{"key", "[fact.x]\nimport = { from = 'app', fact = 'x', typo = 'y' }", `unknown key "typo"`},

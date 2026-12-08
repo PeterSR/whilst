@@ -101,7 +101,7 @@ func (s *Sim) change(values map[string]any, fail []string, extra []plugin.Update
 
 // Apply feeds source updates at the current virtual time and evaluates once.
 // For an import, set Changed to the exporter's time, Provisional for a
-// guess, or Gone to simulate loss of availability.
+// guess, Snapshot to record an event without an occurrence, or Gone to simulate loss of availability.
 func (s *Sim) Apply(updates ...plugin.Update) error {
 	for _, u := range updates {
 		if err := s.check(u.Fact); err != nil {

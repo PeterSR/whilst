@@ -97,6 +97,11 @@ func (c *Config) checkExports(rules map[string]bool, reg *Registry) error {
 			if !rules[rule] {
 				return fmt.Errorf("export %q: no rule named %q", name, rule)
 			}
+			for _, r := range c.Rules {
+				if r.Name == rule && r.On != "" {
+					return fmt.Errorf("export %q: rule %q has on and never matches, so it cannot be exported", name, rule)
+				}
+			}
 		} else if c.Facts[name] == nil {
 			return fmt.Errorf("export %q: no fact named %q", name, name)
 		}

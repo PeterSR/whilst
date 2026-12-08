@@ -229,7 +229,7 @@ debounce = "1s"
 
 func TestExportEventsAndReloadDeltas(t *testing.T) {
 	old := compileSharing(t, `
-export = ["button", "mode", "rule:before", "rule:pressed"]
+export = ["button", "mode", "rule:before"]
 [fact.button]
 dbus_signal = { member = "Press" }
 event = true
@@ -274,7 +274,7 @@ while = "true"
 	e.Evaluate(t1)
 	entries := e.Exports()
 	if len(changed) != 1 || entries[0].Value.([]any)[0] != "press" || entries[1].Value != "quiet" ||
-		entries[2].Value != true || entries[3].Value != false || entries[3].Event {
+		entries[2].Value != true {
 		t.Fatalf("evaluated exports = %+v, changes = %+v", entries, changed)
 	}
 	entries[0].Value.([]any)[0] = "snapshot mutation"
@@ -285,7 +285,7 @@ while = "true"
 	}
 	e.Reload(next)
 	e.Evaluate(t1)
-	if len(changed) != 2 || len(changed[1]) != 5 || changed[1][0].Name != "rule:after" || changed[1][0].Value != true {
+	if len(changed) != 2 || len(changed[1]) != 4 || changed[1][0].Name != "rule:after" || changed[1][0].Value != true {
 		t.Fatalf("reload deltas = %+v", changed)
 	}
 	for _, entry := range changed[1][1:] {

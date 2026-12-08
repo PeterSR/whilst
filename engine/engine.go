@@ -44,6 +44,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"reflect"
 	"slices"
 	"sort"
@@ -451,6 +452,9 @@ func (e *Engine) startSources() {
 		src, err := e.deps.NewSource(f.Def.Fact)
 		if err != nil {
 			f.Err = err.Error()
+			if f.Def.Kind == config.SrcImport {
+				delete(e.waiting, name)
+			}
 			slog.Error("cannot create source", "fact", name, "error", err)
 			continue
 		}
@@ -651,11 +655,7 @@ func (e *Engine) Apply(u plugin.Update, t time.Time) {
 		return
 	}
 	raw := u.Value
-	if imported {
-		raw = copySharedValue(raw, normalizeImportLeaf)
-	} else {
-		raw = value.Normalize(raw)
-	}
+	raw = value.Normalize(raw)
 	v, err := e.convert(f, raw)
 	if err != nil {
 		if imported {
@@ -722,11 +722,27 @@ func (e *Engine) occur(f *fact, r reading, t time.Time) {
 // snapshot of the exporter's state, without counting an occurrence.
 func (e *Engine) snapshotEvent(f *fact, r reading, t time.Time) {
 	f.Updated = t
-	if f.Has && f.Provisional == r.provisional && f.Changed.Equal(r.changed) && reflect.DeepEqual(f.Value, r.value) {
+	changed := f.Changed
+	if !r.changed.IsZero() || f.Def.Kind == config.SrcImport {
+		changed = r.changed
+	}
+	if f.Has && f.Provisional == r.provisional && f.Changed.Equal(changed) && reflect.DeepEqual(f.Value, r.value) {
 		return
 	}
+	switch {
+	case !f.Has || !reflect.DeepEqual(f.Value, r.value):
+		c := plugin.Cause{Fact: f.Def.Name, To: fmtCause(r.value)}
+		if f.Has && !f.Provisional {
+			c.From = fmtCause(f.Value)
+		}
+		e.note(c)
+	case f.Provisional && !r.provisional:
+		e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(r.value), Reason: "confirmed"})
+	case !f.Provisional && r.provisional:
+		e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(r.value), Reason: "value is now provisional"})
+	}
 	f.Value, f.Has, f.Provisional = r.value, true, r.provisional
-	f.Changed = r.changed
+	f.Changed = changed
 	e.dirty = true
 }
 
@@ -754,11 +770,58 @@ func (e *Engine) convert(f *fact, raw any) (any, error) {
 	if f.Def.Kind == config.SrcImport {
 		kind := value.Kind(v)
 		if f.Def.Type != "" && f.Def.Type != "dyn" && f.Def.Type != kind {
+			if n, ok := convertNumber(v, f.Def.Type); ok {
+				return n, nil
+			}
 			return nil, fmt.Errorf("expected %s, got %s", f.Def.Type, kind)
 		}
 		return v, nil
 	}
 	return value.Coerce(v, f.Def.Type)
+}
+
+// convertNumber converts a number to another numeric kind when nothing is
+// lost, as value.Coerce does for local facts.
+func convertNumber(v any, kind string) (any, bool) {
+	switch x := v.(type) {
+	case int64:
+		switch kind {
+		case "uint":
+			if x >= 0 {
+				return uint64(x), true
+			}
+		case "double":
+			if f := float64(x); int64(f) == x && f < 1<<63 {
+				return f, true
+			}
+		}
+	case uint64:
+		switch kind {
+		case "int":
+			if x <= math.MaxInt64 {
+				return int64(x), true
+			}
+		case "double":
+			if f := float64(x); f < 1<<64 && uint64(f) == x {
+				return f, true
+			}
+		}
+	case float64:
+		if x != math.Trunc(x) || math.IsInf(x, 0) || math.IsNaN(x) {
+			return nil, false
+		}
+		switch kind {
+		case "int":
+			if x >= -(1<<63) && x < 1<<63 {
+				return int64(x), true
+			}
+		case "uint":
+			if x >= 0 && x < 1<<64 {
+				return uint64(x), true
+			}
+		}
+	}
+	return nil, false
 }
 
 // offer proposes a new value, honouring debounce.
@@ -800,7 +863,8 @@ func (e *Engine) confirmReading(f *fact, r reading) {
 		reason = "confirmed"
 	case !f.Provisional && r.provisional:
 		reason = "value is now provisional"
-	case (!r.changed.IsZero() || f.Def.Kind == config.SrcImport) && !f.Changed.Equal(r.changed):
+	case f.Def.Kind == config.SrcImport && f.Def.TransProg == nil && !f.Changed.Equal(r.changed),
+		f.Def.Kind != config.SrcImport && !r.changed.IsZero() && !f.Changed.Equal(r.changed):
 		reason = "reported change time changed"
 	}
 	if reason != "" {
@@ -809,7 +873,13 @@ func (e *Engine) confirmReading(f *fact, r reading) {
 	if reason != "" || f.pending != nil || !reflect.DeepEqual(f.Value, r.value) {
 		e.dirty = true
 	}
-	if !r.changed.IsZero() || f.Def.Kind == config.SrcImport {
+	// An import with a transform adopts the exporter's change time only
+	// when its transformed value changes, which is not the case here.
+	if f.Def.Kind == config.SrcImport {
+		if f.Def.TransProg == nil {
+			f.Changed = r.changed
+		}
+	} else if !r.changed.IsZero() {
 		f.Changed = r.changed
 	}
 	f.Value, f.Provisional, f.pending = r.value, r.provisional, nil

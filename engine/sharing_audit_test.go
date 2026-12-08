@@ -1,6 +1,8 @@
 package engine_test
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -233,5 +235,144 @@ while = "duration(d) > duration('1m')"
 		if !r.Matched {
 			t.Errorf("rule %s did not match: %s", r.Name, r.Error)
 		}
+	}
+}
+
+// A: transform hides an exporter change, yet since() resets on the importer.
+func TestTransformedImportKeepsSince(t *testing.T) {
+	down := compileSharing(t, `
+[fact.low]
+import = { from = "up", fact = "battery" }
+type = "bool"
+transform = "value < 20"
+[[rule]]
+name = "low_long"
+while = "low && since('low') > duration('5m')"
+`)
+	dst := engine.New(down, engine.Deps{})
+	t0 := auditT0
+	dst.Apply(share.Update("low", engine.Exported{Name: "battery", Has: true, Value: int64(15), Changed: t0, Type: "int"}), t0)
+	dst.Evaluate(t0)
+	t1 := t0.Add(10 * time.Minute)
+	dst.Evaluate(t1)
+	if !sharedFact(t, dst, "low").Value.(bool) {
+		t.Fatal("not low")
+	}
+	matched := func() bool {
+		for _, r := range dst.Snapshot().Rules {
+			if r.Name == "low_long" {
+				return r.Matched
+			}
+		}
+		return false
+	}
+	if !matched() {
+		t.Fatal("rule should match after 10m low")
+	}
+	// battery 15 -> 14 at exporter: importer's value stays true.
+	dst.Apply(share.Update("low", engine.Exported{Name: "battery", Has: true, Value: int64(14), Changed: t1, Type: "int"}), t1)
+	dst.Evaluate(t1)
+	t.Logf("low changed = %v, matched = %v", sharedFact(t, dst, "low").Changed, matched())
+	if !sharedFact(t, dst, "low").Changed.Equal(t0) || !matched() {
+		t.Errorf("BUG: importer since('low') reset although its value did not change; rule dropped")
+	}
+}
+
+// B: a Snapshot on a local (non-import) event fact with zero Changed wipes its change time.
+func TestSnapshotOnLocalEventKeepsChanged(t *testing.T) {
+	comp := compileSharing(t, `
+[fact.button]
+dbus_signal = { member = "Press" }
+event = true
+`)
+	e := engine.New(comp, engine.Deps{})
+	e.Apply(plugin.Update{Fact: "button", Value: "p"}, auditT0)
+	e.Evaluate(auditT0)
+	t1 := auditT0.Add(time.Second)
+	e.Apply(plugin.Update{Fact: "button", Value: "p", Snapshot: true}, t1)
+	e.Evaluate(t1)
+	if f := sharedFact(t, e, "button"); f.Changed.IsZero() {
+		t.Errorf("BUG: snapshot without change time on a local event made since() never: %+v", f)
+	}
+}
+
+func TestImportNumericConversions(t *testing.T) {
+	comp := compileSharing(t, `
+[fact.i]
+import = "up"
+type = "int"
+[fact.d]
+import = "up"
+type = "double"
+[fact.u]
+import = "up"
+type = "uint"
+[fact.ts]
+import = "up"
+[fact.local]
+command = "x"
+[[rule]]
+name = "ts_str"
+while = "ts == '2026-12-08T20:00:00Z'"
+[[rule]]
+name = "local_str"
+while = "local == '2026-12-08T20:00:00Z'"
+`)
+	e := engine.New(comp, engine.Deps{})
+	e.Apply(plugin.Update{Fact: "i", Value: uint8(5)}, auditT0)
+	e.Apply(plugin.Update{Fact: "d", Value: int64(80)}, auditT0)
+	e.Apply(plugin.Update{Fact: "u", Value: float64(7)}, auditT0)
+	e.Apply(plugin.Update{Fact: "ts", Value: auditT0}, auditT0)
+	e.Apply(plugin.Update{Fact: "local", Value: auditT0}, auditT0)
+	e.Evaluate(auditT0)
+	if f := sharedFact(t, e, "i"); f.Value != int64(5) {
+		t.Errorf("i = %+v", f)
+	}
+	if f := sharedFact(t, e, "d"); f.Value != float64(80) {
+		t.Errorf("d = %+v", f)
+	}
+	if f := sharedFact(t, e, "u"); f.Value != uint64(7) {
+		t.Errorf("u = %+v", f)
+	}
+	for _, r := range e.Snapshot().Rules {
+		if !r.Matched {
+			t.Errorf("rule %s did not match: %s", r.Name, r.Error)
+		}
+	}
+	e.Apply(plugin.Update{Fact: "i", Value: 2.5}, auditT0)
+	if f := sharedFact(t, e, "i"); f.HasValue || f.Error == "" {
+		t.Errorf("2.5 into int should go gone: %+v", f)
+	}
+	e.Apply(plugin.Update{Fact: "i", Value: "5"}, auditT0)
+	if f := sharedFact(t, e, "i"); f.HasValue {
+		t.Errorf("a string into int should go gone: %+v", f)
+	}
+}
+
+func TestSnapshotEventRecordsCause(t *testing.T) {
+	comp := compileSharing(t, "[fact.button]\ndbus_signal = { member = \"Press\" }\nevent = true\n")
+	e := engine.New(comp, engine.Deps{})
+	e.Apply(plugin.Update{Fact: "button", Value: "a", Snapshot: true, Provisional: true}, auditT0)
+	e.Evaluate(auditT0)
+	e.Apply(plugin.Update{Fact: "button", Value: "a", Snapshot: true}, auditT0.Add(time.Second))
+	e.Evaluate(auditT0.Add(time.Second))
+	if f := sharedFact(t, e, "button"); f.Provisional || f.Value != "a" {
+		t.Fatalf("not confirmed: %+v", f)
+	}
+}
+
+func TestImportSourceErrorSurvivesSettle(t *testing.T) {
+	comp := compileSharing(t, "settle = \"20ms\"\n[fact.x]\nimport = \"up\"\n")
+	e := engine.New(comp, engine.Deps{NewSource: func(*config.Fact) (plugin.Source, error) { return nil, errors.New("no such exporter") }})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+	var f engine.FactStatus
+	e.Do(func() { f = sharedFact(t, e, "x") })
+	cancel()
+	<-done
+	if f.Error != "no such exporter" {
+		t.Fatalf("error = %q", f.Error)
 	}
 }

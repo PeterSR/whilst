@@ -37,9 +37,10 @@ type Update struct {
 	// lower Seq than one it already applied. Zero means unordered.
 	Seq int64
 	// Changed supplies the value's change time, including on a first reading.
-	// For an import fact it is exactly the change time at the exporter, and
-	// zero means the value has never been seen to change (since() is then
-	// never). For other facts zero uses the engine's local timing rules, and
+	// For an import fact without a transform it is exactly the change time
+	// at the exporter, and zero means the value has never been seen to
+	// change (since() is then never); with a transform, it is adopted only
+	// when the transformed value changes. For other facts zero uses the engine's local timing rules, and
 	// an occurrence of an event fact with no change time happens at the
 	// time of arrival.
 	Changed time.Time
@@ -49,7 +50,8 @@ type Update struct {
 	// Snapshot says the value comes from a snapshot of the exporter's state,
 	// not a new arrival. For an event fact it records the value and change
 	// time without counting an occurrence (no on rules fire and there is no
-	// occurrence cause). For other facts it has no effect.
+	// occurrence cause); a zero Changed replaces the change time only for an
+	// import. For other facts it has no effect.
 	Snapshot bool
 	// Gone clears the fact's value and supplies the reason shown in status.
 	// It takes precedence over Err, which alone leaves the value in place.
