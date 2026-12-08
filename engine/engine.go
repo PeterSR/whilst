@@ -191,6 +191,9 @@ type reading struct {
 	value       any
 	changed     time.Time
 	provisional bool
+	// guessed is set for a derived reading computed while an input was a
+	// guess; such a reading is no real reading of the fact.
+	guessed bool
 }
 
 type pending struct {
@@ -921,7 +924,7 @@ func (e *Engine) confirmReading(f *fact, r reading) {
 		f.Changed = r.changed
 	}
 	f.Value, f.Provisional, f.pending = r.value, r.provisional, nil
-	f.real = f.real || !r.provisional
+	f.real = f.real || (!r.provisional && !r.guessed)
 }
 
 // setBy is set for a change made by something other than the fact's source,
@@ -950,7 +953,7 @@ func (e *Engine) storeReading(f *fact, r reading, t time.Time, by string) {
 		// reading: after that, any new value is one.
 		f.Changed = t
 	}
-	f.real = f.real || !r.provisional
+	f.real = f.real || (!r.provisional && !r.guessed)
 	if f.Has && !f.Provisional {
 		c.From = fmtCause(f.Value)
 		slog.Info("fact changed", "fact", f.Def.Name, "from", value.Format(f.Value), "to", value.Format(r.value))
@@ -1190,11 +1193,7 @@ again:
 		if guess && f.Has && !value.Equal(f.Value, out) {
 			f.Provisional = true
 		}
-		wasReal := f.real
-		e.offer(f, out, t)
-		if guess {
-			f.real = wasReal // a value computed from a guess is no real reading
-		}
+		e.offerReading(f, reading{value: out, guessed: guess}, t)
 		f.Provisional = f.Provisional || guess
 		vars[name] = f.Value
 	}

@@ -596,3 +596,43 @@ func TestExprSinceAcrossInputReload(t *testing.T) {
 		t.Errorf("e.changed=%v but a.changed=%v", x.Changed, a.Changed)
 	}
 }
+
+func debouncedExpr(cmd, ex string) string {
+	return "[fact.a]\ncommand = '" + cmd + "'\ntype = 'int'\n[fact.e]\nexpr = '" + ex + "'\ntype = 'bool'\ndebounce = '1m'\n"
+}
+
+func evalSteps(e *engine.Engine, from time.Time) {
+	for i := 0; i < 5; i++ {
+		e.Evaluate(from.Add(time.Duration(i) * 30 * time.Second))
+	}
+}
+
+// A debounced expr value committed while its input is a guess is no real
+// reading, so replacing it later is not a change.
+func TestDebouncedGuessCommitIsNotReal(t *testing.T) {
+	e := engine.New(compileSharing(t, debouncedExpr("r", "a > 5")), engine.Deps{})
+	e.Apply(plugin.Update{Fact: "a", Value: int64(1)}, auditT0)
+	e.Evaluate(auditT0)
+	t1 := auditT0.Add(time.Minute)
+	e.Reload(compileSharing(t, debouncedExpr("r2", "a > 0")))
+	evalSteps(e, t1)
+	t2 := t1.Add(10 * time.Minute)
+	e.Apply(plugin.Update{Fact: "a", Value: int64(0)}, t2)
+	evalSteps(e, t2)
+	if f := sharedFact(t, e, "e"); !f.Changed.IsZero() {
+		t.Fatalf("e changed = %v, want never (%+v)", f.Changed, f)
+	}
+}
+
+func TestDebouncedExprGenuineChangeRecorded(t *testing.T) {
+	e := engine.New(compileSharing(t, debouncedExpr("r", "a > 5")), engine.Deps{})
+	e.Apply(plugin.Update{Fact: "a", Value: int64(1)}, auditT0)
+	evalSteps(e, auditT0)
+	t2 := auditT0.Add(10 * time.Minute)
+	e.Apply(plugin.Update{Fact: "a", Value: int64(9)}, t2)
+	evalSteps(e, t2)
+	f := sharedFact(t, e, "e")
+	if f.Value != true || f.Changed.IsZero() {
+		t.Fatalf("genuine change not recorded: %+v", f)
+	}
+}
