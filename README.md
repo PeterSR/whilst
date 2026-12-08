@@ -111,17 +111,18 @@ The config's `export` list names facts and rule match states to publish. Applica
 
 | API | What it provides |
 |---|---|
-| `(*engine.Engine).Exports() []engine.Exported` | A snapshot with name, presence, value, change time, guess flag, declared type and event flag for each configured export. Call through `Do` from outside the engine goroutine. |
-| `engine.Deps.OnExport func([]engine.Exported)` | The first evaluated snapshot, then just the entries whose value, availability, change time, guess flag, type or event flag changed. A removal is sent with `Has: false`. |
-| `engine.Deps.OnOccurrence func(engine.Exported)` | Every occurrence of an exported event fact as it arrives, including repeats and occurrences grouped into one rule evaluation. Use this callback to forward live occurrences. |
+| `(*engine.Engine).Exports() []engine.Exported` | A snapshot with name, presence, value, change time, guess flag, declared type and event flag for each configured export. Call through `Do` from outside the engine goroutine. A rule export is a guess while the rule waits for a first reading and before its first evaluation. Entries describe the exporter's state: a transport applies them with `share.Update`. |
+| `engine.Deps.OnExport func([]engine.Exported)` | The first evaluated snapshot, then just the entries whose value, availability, change time, guess flag, type or event flag changed. A removal is sent with `Has: false`. A transport applies the entries with `share.Update`, which for an event fact records the value and change time without counting an occurrence. |
+| `engine.Deps.OnOccurrence func(engine.Exported)` | Every occurrence of an exported event fact as it arrives, including repeats and occurrences grouped into one rule evaluation. Use this callback to forward live occurrences. A transport applies each one with `share.Occurrence`, which counts it on the importer. |
 
 Both callbacks run on the engine goroutine. They must return promptly and must not call `Do`. Queue any transport I/O for another goroutine.
 
 An application supplies import sources through `Deps.NewSource`. The fact's `Spec` is a `config.ImportSpec` with `From` and `Fact`. The CEL-free `share` package exposes `Encode(share.Exported) ([]byte, error)` and `Decode([]byte) (share.Exported, error)`. `engine.Exported` is an alias of `share.Exported`. The codec preserves integers, doubles, booleans, strings, timestamps, durations, lists, maps and null. It rejects NaN and infinities.
 
-Use `share.Update(localName string, e share.Exported) plugin.Update` to feed received entries to an import. A source may supply the fields directly:
+Use `share.Update(localName string, e share.Exported) plugin.Update` to feed snapshot entries (from `Exports` and `OnExport`) to an import, and `share.Occurrence(localName string, e share.Exported) plugin.Update` for occurrences received from `OnOccurrence`. Applying an exported event with `share.Update` never counts an occurrence, so a resync cannot fire `on` rules twice. A source may supply the fields directly:
 
-- `Changed time.Time` supplies the source's change time, even on a first or equal reading. With zero, a new import uses the arrival time and ordinary facts follow their usual local change tracking.
+- `Changed time.Time` supplies the source's change time, even on a first or equal reading. For an import it is exactly the exporter's change time, and zero means never changed (`since()` is then never). For an ordinary fact, zero follows the usual local change tracking, and an event occurrence with zero happens at its arrival time.
+- `Snapshot bool` says the value comes from a snapshot of the exporter's state, not a new arrival. For an event fact it records the value and change time without counting an occurrence; for other facts it has no effect. `share.Update` sets it for event facts.
 - `Provisional bool` marks a guess. An equal confirmed reading clears the guess without counting as a value change.
 - `Gone string` clears the value and shows the reason in status. Use it when an exporter disconnects. `Err` alone reports a read error and preserves the last value.
 

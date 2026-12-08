@@ -191,7 +191,7 @@ enter = { notify = "pressed" }
 	}
 	e.Apply(plugin.Update{Fact: "power", Gone: "gone"}, later)
 	e.Apply(plugin.Update{Fact: "power", Value: true}, later)
-	if f := sharedFact(t, e, "power"); !f.Changed.Equal(later) {
+	if f := sharedFact(t, e, "power"); !f.Changed.IsZero() {
 		t.Fatalf("zero remote change time = %+v", f)
 	}
 }

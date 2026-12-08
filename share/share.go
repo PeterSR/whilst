@@ -198,9 +198,21 @@ func unmarshal[T any](data json.RawMessage) (T, error) {
 
 // Update converts an export to an update for a local import fact. The
 // application supplies the local name, which may differ from the remote one.
+//
+// Use it for entries that describe the exporter's current state (what
+// Exports and OnExport deliver). For an event fact the update is a snapshot:
+// it records the value and change time but does not count an occurrence.
+// Occurrences delivered through OnOccurrence go through Occurrence instead.
 func Update(fact string, e Exported) plugin.Update {
 	if !e.Has {
 		return plugin.Update{Fact: fact, Gone: fmt.Sprintf("export %q has no value", e.Name)}
 	}
+	return plugin.Update{Fact: fact, Value: e.Value, Changed: e.Changed, Provisional: e.Provisional, Snapshot: e.Event}
+}
+
+// Occurrence converts an occurrence of an exported event fact, as delivered
+// through OnOccurrence, to an update that counts as one occurrence on the
+// importer.
+func Occurrence(fact string, e Exported) plugin.Update {
 	return plugin.Update{Fact: fact, Value: e.Value, Changed: e.Changed, Provisional: e.Provisional}
 }

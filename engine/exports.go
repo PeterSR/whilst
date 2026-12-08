@@ -21,7 +21,12 @@ func (e *Engine) Exports() []Exported {
 		if f := e.facts[name]; f != nil {
 			out = append(out, exportedFact(f))
 		} else if r := e.exportRules[name]; r != nil {
-			out = append(out, Exported{Name: name, Has: true, Value: r.Matched, Changed: r.Since, Type: "bool"})
+			// Until the rule has been evaluated, and while it waits for a
+			// first reading, its state is a guess.
+			out = append(out, Exported{
+				Name: name, Has: true, Value: r.Matched, Changed: r.Since, Type: "bool",
+				Provisional: r.Waiting || (!r.evaluated && r.Def.On == ""),
+			})
 		}
 	}
 	return out
@@ -95,8 +100,12 @@ func normalizeImportLeaf(v any) any {
 	switch x := v.(type) {
 	case time.Time:
 		return x.UTC()
-	case time.Duration, uint64:
-		return v
+	case time.Duration:
+		return value.Normalize(x)
+	case uint, uint8, uint16, uint32, uint64, uintptr:
+		return reflect.ValueOf(x).Uint()
+	case int, int8, int16, int32, int64:
+		return reflect.ValueOf(x).Int()
 	default:
 		return value.Normalize(v)
 	}

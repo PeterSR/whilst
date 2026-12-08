@@ -205,7 +205,10 @@ type rule struct {
 	// Waiting is set when Err only means a fact has no confirmed value
 	// yet, as opposed to a condition that cannot work.
 	Waiting bool
-	Temp    *temp
+	// evaluated is set once the rule's condition has been evaluated since
+	// the engine started; until then an export of the rule is a guess.
+	evaluated bool
+	Temp      *temp
 	// Cause says why the rule last started or stopped matching (for a
 	// rule with on: why it last fired).
 	Cause []plugin.Cause
@@ -307,6 +310,7 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 			// over (see Reload).
 			r.Matched, r.Since, r.FalseSince = old.Matched, old.Since, old.FalseSince
 			r.Cause, r.lingerCause, r.Fired = old.Cause, old.lingerCause, old.Fired
+			r.evaluated = old.evaluated
 		}
 		e.rules = append(e.rules, r)
 		if name := "rule:" + d.Name; slices.Contains(comp.Config.Exports, name) {
@@ -671,10 +675,11 @@ func (e *Engine) Apply(u plugin.Update, t time.Time) {
 	f.Err = ""
 	f.reported = imported
 	r := reading{value: v, changed: u.Changed.Round(0), provisional: u.Provisional}
-	if imported && r.changed.IsZero() && f.Changed.IsZero() {
-		r.changed = t
-	}
 	if f.Def.Event {
+		if u.Snapshot {
+			e.snapshotEvent(f, r, t)
+			return
+		}
 		e.occur(f, r, t)
 		return
 	}
@@ -711,6 +716,18 @@ func (e *Engine) occur(f *fact, r reading, t time.Time) {
 	if e.deps.OnOccurrence != nil && slices.Contains(e.comp.Config.Exports, f.Def.Name) {
 		e.deps.OnOccurrence(exportedFact(f))
 	}
+}
+
+// snapshotEvent records the value and change time of an event fact from a
+// snapshot of the exporter's state, without counting an occurrence.
+func (e *Engine) snapshotEvent(f *fact, r reading, t time.Time) {
+	f.Updated = t
+	if f.Has && f.Provisional == r.provisional && f.Changed.Equal(r.changed) && reflect.DeepEqual(f.Value, r.value) {
+		return
+	}
+	f.Value, f.Has, f.Provisional = r.value, true, r.provisional
+	f.Changed = r.changed
+	e.dirty = true
 }
 
 // note records a change, for the causes of the next evaluation.
@@ -783,7 +800,7 @@ func (e *Engine) confirmReading(f *fact, r reading) {
 		reason = "confirmed"
 	case !f.Provisional && r.provisional:
 		reason = "value is now provisional"
-	case !r.changed.IsZero() && !f.Changed.Equal(r.changed):
+	case (!r.changed.IsZero() || f.Def.Kind == config.SrcImport) && !f.Changed.Equal(r.changed):
 		reason = "reported change time changed"
 	}
 	if reason != "" {
@@ -792,7 +809,7 @@ func (e *Engine) confirmReading(f *fact, r reading) {
 	if reason != "" || f.pending != nil || !reflect.DeepEqual(f.Value, r.value) {
 		e.dirty = true
 	}
-	if !r.changed.IsZero() {
+	if !r.changed.IsZero() || f.Def.Kind == config.SrcImport {
 		f.Changed = r.changed
 	}
 	f.Value, f.Provisional, f.pending = r.value, r.provisional, nil
@@ -814,6 +831,9 @@ func (e *Engine) storeReading(f *fact, r reading, t time.Time, by string) {
 	f.pending = nil
 	c := plugin.Cause{Fact: f.Def.Name, To: fmtCause(r.value), By: by}
 	switch {
+	case f.Def.Kind == config.SrcImport:
+		// An import's change time is the exporter's, zero meaning never.
+		f.Changed = r.changed
 	case !r.changed.IsZero():
 		f.Changed = r.changed
 	case f.Has && !f.Provisional && !r.provisional:
@@ -877,6 +897,7 @@ func (e *Engine) Evaluate(t time.Time) {
 			m, err := r.Def.While.EvalBool(vars, ctx)
 			inputs := r.Def.While.Facts
 			r.Waiting, r.Holding = false, false
+			r.evaluated = true
 			if r.Matched && r.Def.Hold != nil && (err != nil || !m) {
 				// A matching rule stays on while its hold condition is
 				// true, even when its while condition is not.

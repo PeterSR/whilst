@@ -37,11 +37,20 @@ type Update struct {
 	// lower Seq than one it already applied. Zero means unordered.
 	Seq int64
 	// Changed supplies the value's change time, including on a first reading.
-	// Zero uses the engine's local timing rules.
+	// For an import fact it is exactly the change time at the exporter, and
+	// zero means the value has never been seen to change (since() is then
+	// never). For other facts zero uses the engine's local timing rules, and
+	// an occurrence of an event fact with no change time happens at the
+	// time of arrival.
 	Changed time.Time
 	// Provisional keeps this value as a guess. An equal confirmed reading
 	// clears the guess without counting as a value change.
 	Provisional bool
+	// Snapshot says the value comes from a snapshot of the exporter's state,
+	// not a new arrival. For an event fact it records the value and change
+	// time without counting an occurrence (no on rules fire and there is no
+	// occurrence cause). For other facts it has no effect.
+	Snapshot bool
 	// Gone clears the fact's value and supplies the reason shown in status.
 	// It takes precedence over Err, which alone leaves the value in place.
 	Gone string

@@ -66,9 +66,9 @@ An `import` fact reads one entry shared by another engine. The string form uses 
 
 An import accepts `type` (default `dyn`), `transform`, `initial` and `event`. The received value, after any transform, must have the declared kind. A mismatch clears the value and status names the exporter, the remote fact and the expected and actual kinds. Imports accept every pushed occurrence when `event = true`. They cannot use `debounce`.
 
-An import keeps the exporter's reported change time and guess state. With no change time supplied, a new value uses the arrival time under the engine's usual change tracking. `since()` treats a change time ahead of the local clock as zero elapsed time. A remembered import starts as a guess after a restart. Reloading an unchanged import keeps its current reading.
+An import keeps the exporter's reported change time and guess state. The import's change time is exactly the exporter's: if the exporter reports none (a first reading, or a rule that has not changed since it started), the import has never changed and `since()` gives never. A transport applies exported entries with `share.Update` and event occurrences with `share.Occurrence`; an exported event delivered as a snapshot is recorded without counting an occurrence. `since()` treats a change time ahead of the local clock as zero elapsed time. A remembered import starts as a guess after a restart. Reloading an unchanged import keeps its current reading.
 
-When the exporter disappears, its source reports that the fact is gone. The import loses its value and change time, and status shows the reason. Rules read it as they would before the first reading. A normal read error leaves the previous value in place. If an import has supplied neither a value nor a reason by the end of `settle`, it goes away with the reason `<from> has not reported`. New or unreported imports get the same deadline after a reload, while the engine continues evaluating rules.
+When the exporter disappears, its source reports that the fact is gone. The import loses its value and change time, and status shows the reason. Rules read it as they would before the first reading. A normal read error leaves the previous value in place. If an import has supplied neither a value nor a gone reason by the end of `settle` (a read error does not count), it goes away with the reason `<from> has not reported`. New or unreported imports get the same deadline after a reload, while the engine continues evaluating rules.
 
 ### expr facts
 
@@ -140,7 +140,7 @@ Most facts are values: an update with the same value as before changes nothing. 
 export = ["ac", "rule:quiet"]
 ```
 
-All files can contribute to this list. Repeated entries are included once. A name refers to a fact, or to a rule when prefixed with `rule:`. Unknown names and temporary rule names starting with `ensure:` are errors. A rule export is a boolean with the rule's last match change time. A rule counts as matched while it holds or lingers. A rule with `on` always exports false.
+All files can contribute to this list. Repeated entries are included once. A name refers to a fact, or to a rule when prefixed with `rule:`. Unknown names and temporary rule names starting with `ensure:` are errors. A rule export is a boolean with the rule's last match change time. A rule counts as matched while it holds or lingers. A rule with `on` always exports false. A rule export is a guess (provisional) while the rule waits for a first reading of a fact and before its first evaluation, and importers treat it like any other guess.
 
 An export cannot depend on an import. The compiler traces expression and state machine inputs, rule conditions and event triggers, and every rule `enter` or `exit` or transition `do` that sets a state fact. If it finds a path to an import, the error shows the chain. For example, exporting `mode` fails if a rule reads an import and sets `mode`.
 
