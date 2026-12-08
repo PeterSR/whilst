@@ -150,6 +150,30 @@ expect = { actions = ["pressed:enter:notify"] }
 	}
 }
 
+func TestImportChangedAcceptsDatetime(t *testing.T) {
+	comp, outs := compile(t, `
+[fact.power]
+import = "upstream"
+type = "bool"
+[[rule]]
+name = "recent"
+while = "since('power') < duration('5s')"
+`)
+	sc, err := whilsttest.ParseScenario(`
+start = "2026-12-08T20:00:00Z"
+
+[[step]]
+import = { power = { value = true, changed = 2026-12-08T19:59:57Z } }
+expect = { matched = ["recent"] }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fails, err := sc.Run(comp, outs); err != nil || len(fails) > 0 {
+		t.Fatalf("scenario failures = %v, error = %v", fails, err)
+	}
+}
+
 const tripConfig = `
 [fact.ssid]
 type = "string"

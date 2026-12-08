@@ -75,7 +75,8 @@ func (s *Sim) Now() time.Time { return s.now }
 
 // Set gives facts new values at the current time, as their sources would,
 // and evaluates once, so the values are seen together. Every fact but expr
-// facts can be set, including state facts and state machines.
+// facts can be set, including state facts and state machines. An import set
+// this way has no change time (since() is never); use Apply with Changed.
 func (s *Sim) Set(values map[string]any) error { return s.Change(values, nil) }
 
 // Fail reports a read error for each named fact at the current time, and

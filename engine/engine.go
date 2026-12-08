@@ -170,6 +170,9 @@ type fact struct {
 	// real is set once the fact has had a real (non-provisional) reading
 	// in this run. Until then, confirming a guess counts as a first reading.
 	real bool
+	// srcErr is set while the fact's error comes from failing to build its
+	// source.
+	srcErr bool
 	// occurred counts occurrences of an event fact not yet evaluated.
 	occurred int
 	// transErr holds, per transition of a state machine, why its
@@ -267,6 +270,7 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 			f.Value, f.Has, f.Provisional = old.Value, old.Has, old.Provisional
 			f.Changed, f.Updated, f.Err = old.Changed, old.Updated, old.Err
 			f.reported, f.occurred = old.reported, old.occurred
+			f.real, f.srcErr = old.real, old.srcErr
 		case carry && d.Kind == config.SrcStateMachine:
 			// A state machine keeps its state while the state exists.
 			if s, ok := old.Value.(string); ok && slices.Contains(d.States, s) {
@@ -285,6 +289,7 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 			}
 		case carry && old.Def.SourceKey() == d.SourceKey() && old.Def.Type == d.Type && old.Def.Transform == d.Transform:
 			f.Value, f.Has, f.Provisional, f.Changed, f.Updated = old.Value, true, old.Provisional, old.Changed, old.Updated
+			f.real = old.real
 			if d.Event && old.Def.Event {
 				f.occurred = old.occurred
 			}
@@ -467,7 +472,7 @@ func (e *Engine) startSources() {
 		if err != nil {
 			if f.Def.Kind == config.SrcImport {
 				// Clear any guess and keep the error as the reason.
-				f.reported = true
+				f.reported, f.srcErr = true, true
 				delete(e.waiting, name)
 				e.gone(f, err.Error(), now())
 			} else {
@@ -478,6 +483,11 @@ func (e *Engine) startSources() {
 		}
 		if src == nil {
 			continue
+		}
+		if f.srcErr {
+			// The source can be built now: wait for it like any import.
+			f.srcErr, f.reported, f.Err = false, false, ""
+			e.waiting[name] = true
 		}
 		f.src = src
 		if f.Def.Rereadable() && f.Def.Kind != config.SrcImport {
@@ -934,7 +944,9 @@ func (e *Engine) storeReading(f *fact, r reading, t time.Time, by string) {
 		f.Changed = r.changed
 	case !r.changed.IsZero():
 		f.Changed = r.changed
-	case f.Has && !f.Provisional:
+	case f.Has && (!f.Provisional || f.real):
+		// Replacing a guess is no change, but only before the first real
+		// reading: after that, any new value is one.
 		f.Changed = t
 	}
 	f.real = f.real || !r.provisional
@@ -1177,7 +1189,11 @@ again:
 		if guess && f.Has && !value.Equal(f.Value, out) {
 			f.Provisional = true
 		}
+		wasReal := f.real
 		e.offer(f, out, t)
+		if guess {
+			f.real = wasReal // a value computed from a guess is no real reading
+		}
 		f.Provisional = f.Provisional || guess
 		vars[name] = f.Value
 	}

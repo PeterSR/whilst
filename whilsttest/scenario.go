@@ -39,7 +39,8 @@ func DefaultStart() time.Time { return time.Date(2026, 1, 5, 9, 0, 0, 0, time.UT
 //	[step.expect.facts]
 //	trip = "waiting"
 //
-// An import reading takes a value, an optional RFC 3339 change time,
+// Setting an import with set sends no change time, so since() stays never;
+// use import with changed to give one. An import reading takes a value, an optional RFC 3339 change time,
 // provisional flag and snapshot flag (for an event fact, record without
 // counting an occurrence), or a gone reason in place of the value. A step first
 // advances the clock to its time (evaluating at every wake-up
@@ -78,7 +79,7 @@ type stepFile struct {
 
 type importFile struct {
 	Value       any    `toml:"value"`
-	Changed     string `toml:"changed"`
+	Changed     any    `toml:"changed"` // an RFC 3339 string or a TOML datetime
 	Provisional bool   `toml:"provisional"`
 	Snapshot    bool   `toml:"snapshot"`
 	Gone        string `toml:"gone"`
@@ -135,15 +136,21 @@ func ParseScenario(src string) (*Scenario, error) {
 			im := sf.Import[name]
 			u := plugin.Update{Fact: name, Value: im.Value, Provisional: im.Provisional, Snapshot: im.Snapshot, Gone: im.Gone}
 			switch {
-			case im.Gone != "" && (im.Value != nil || im.Changed != "" || im.Provisional || im.Snapshot):
+			case im.Gone != "" && (im.Value != nil || im.Changed != nil || im.Provisional || im.Snapshot):
 				return nil, fmt.Errorf("step %d: import %s: gone cannot be combined with a reading", i+1, name)
 			case im.Gone == "" && im.Value == nil:
 				return nil, fmt.Errorf("step %d: import %s: needs a value or gone reason", i+1, name)
 			}
-			if im.Changed != "" {
-				if u.Changed, err = time.Parse(time.RFC3339, im.Changed); err != nil {
+			switch c := im.Changed.(type) {
+			case nil:
+			case time.Time:
+				u.Changed = c
+			case string:
+				if u.Changed, err = time.Parse(time.RFC3339, c); err != nil {
 					return nil, fmt.Errorf("step %d: import %s: changed: %w", i+1, name, err)
 				}
+			default:
+				return nil, fmt.Errorf("step %d: import %s: changed must be an RFC 3339 string or a datetime", i+1, name)
 			}
 			st.Updates = append(st.Updates, u)
 		}

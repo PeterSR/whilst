@@ -502,3 +502,78 @@ func TestImportStartErrorSurvivesSettle(t *testing.T) {
 		t.Fatalf("error = %q", f.Error)
 	}
 }
+
+type nopSource struct{}
+
+func (nopSource) Start(context.Context, func(plugin.Update)) error { return nil }
+func (nopSource) Refresh()                                         {}
+func (nopSource) Describe() string                                 { return "nop" }
+
+const lowSrc = `
+[fact.low]
+import = { from = "up", fact = "battery" }
+type = "bool"
+transform = "value < 20"
+`
+
+func batteryUpdate(v int64, changed time.Time) plugin.Update {
+	return share.Update("low", engine.Exported{Name: "battery", Has: true, Value: v, Changed: changed, Type: "int"})
+}
+
+func TestReloadKeepsFirstReadingFlag(t *testing.T) {
+	e := engine.New(compileSharing(t, lowSrc), engine.Deps{})
+	t0 := auditT0
+	e.Apply(batteryUpdate(15, t0), t0)
+	e.Evaluate(t0)
+	t1 := t0.Add(time.Minute)
+	e.Apply(batteryUpdate(14, t1), t1)
+	e.Reload(compileSharing(t, lowSrc+"\n[fact.other]\nstate = ['a']\n"))
+	e.Evaluate(t1)
+	t2 := t1.Add(time.Minute)
+	e.Apply(batteryUpdate(13, t2), t2)
+	if c := sharedFact(t, e, "low").Changed; !c.Equal(t0) {
+		t.Errorf("after reload changed = %v, want %v", c, t0)
+	}
+}
+
+func TestProvisionalBlipEndsAtConfirmation(t *testing.T) {
+	e := engine.New(compileSharing(t, "[fact.ac]\ncommand = 'r'\ntype = 'bool'\n"), engine.Deps{})
+	t0 := auditT0
+	e.Apply(plugin.Update{Fact: "ac", Value: false}, t0)
+	t1 := t0.Add(time.Minute)
+	e.Apply(plugin.Update{Fact: "ac", Value: true}, t1)
+	t2 := t1.Add(time.Minute)
+	e.Apply(plugin.Update{Fact: "ac", Value: false, Provisional: true}, t2)
+	t3 := t2.Add(time.Minute)
+	e.Apply(plugin.Update{Fact: "ac", Value: true}, t3)
+	if f := sharedFact(t, e, "ac"); !f.Changed.Equal(t3) || f.Value != true {
+		t.Fatalf("%+v", f)
+	}
+}
+
+func TestStaleSourceErrorClearedAfterReload(t *testing.T) {
+	src := "settle = \"20ms\"\n[fact.x]\nimport = \"up\"\n"
+	fail := true
+	e := engine.New(compileSharing(t, src), engine.Deps{NewSource: func(*config.Fact) (plugin.Source, error) {
+		if fail {
+			return nil, errors.New("no such exporter")
+		}
+		return nopSource{}, nil
+	}})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx) }()
+	time.Sleep(100 * time.Millisecond)
+	e.Do(func() {
+		fail = false
+		e.Reload(compileSharing(t, src+"[fact.y]\nstate=['a']\n"))
+	})
+	time.Sleep(200 * time.Millisecond)
+	var f engine.FactStatus
+	e.Do(func() { f = sharedFact(t, e, "x") })
+	cancel()
+	<-done
+	if f.Error != "up has not reported" {
+		t.Fatalf("error = %q", f.Error)
+	}
+}
