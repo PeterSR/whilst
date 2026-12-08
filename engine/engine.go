@@ -42,6 +42,7 @@ package engine
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -166,6 +167,9 @@ type fact struct {
 	lastSeq int64 // highest Update.Seq applied
 	// reported means an import received a usable value or a Gone update.
 	reported bool
+	// real is set once the fact has had a real (non-provisional) reading
+	// in this run. Until then, confirming a guess counts as a first reading.
+	real bool
 	// occurred counts occurrences of an event fact not yet evaluated.
 	occurred int
 	// transErr holds, per transition of a state machine, why its
@@ -286,8 +290,18 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 			}
 		case carry && d.Rereadable():
 			// The definition changed: keep the old value as a guess until
-			// the new source reads, if it still fits.
-			if v, err := value.Coerce(old.Value, d.Type); err == nil {
+			// the new source reads, if it still fits. An import is held to
+			// its strict check.
+			v, err := value.Coerce(old.Value, d.Type)
+			if d.Kind == config.SrcImport {
+				var ok bool
+				if v, ok = fitImport(d.Type, old.Value); !ok {
+					err = errors.New("does not fit")
+				} else {
+					err = nil
+				}
+			}
+			if err == nil {
 				// since() keeps running: replacing a guess is not a change.
 				f.Value, f.Has, f.Provisional, f.Changed = v, true, true, old.Changed
 			} else {
@@ -451,9 +465,13 @@ func (e *Engine) startSources() {
 		}
 		src, err := e.deps.NewSource(f.Def.Fact)
 		if err != nil {
-			f.Err = err.Error()
 			if f.Def.Kind == config.SrcImport {
+				// Clear any guess and keep the error as the reason.
+				f.reported = true
 				delete(e.waiting, name)
+				e.gone(f, err.Error(), now())
+			} else {
+				f.Err = err.Error()
 			}
 			slog.Error("cannot create source", "fact", name, "error", err)
 			continue
@@ -519,7 +537,11 @@ func (e *Engine) expireImports(t time.Time) {
 		f := e.facts[name]
 		if f.Def.Kind == config.SrcImport {
 			spec := f.Def.Spec.(config.ImportSpec)
-			e.gone(f, spec.From+" has not reported", t)
+			reason := spec.From + " has not reported"
+			if f.Err != "" {
+				reason = f.Err // such as a source that cannot start
+			}
+			e.gone(f, reason, t)
 		}
 	}
 }
@@ -654,8 +676,7 @@ func (e *Engine) Apply(u plugin.Update, t time.Time) {
 		e.dirty = true
 		return
 	}
-	raw := u.Value
-	raw = value.Normalize(raw)
+	raw := value.Normalize(u.Value)
 	v, err := e.convert(f, raw)
 	if err != nil {
 		if imported {
@@ -726,11 +747,11 @@ func (e *Engine) snapshotEvent(f *fact, r reading, t time.Time) {
 	if !r.changed.IsZero() || f.Def.Kind == config.SrcImport {
 		changed = r.changed
 	}
-	if f.Has && f.Provisional == r.provisional && f.Changed.Equal(changed) && reflect.DeepEqual(f.Value, r.value) {
+	if f.Has && f.Provisional == r.provisional && f.Changed.Equal(changed) && value.Equal(f.Value, r.value) {
 		return
 	}
 	switch {
-	case !f.Has || !reflect.DeepEqual(f.Value, r.value):
+	case !f.Has || !value.Equal(f.Value, r.value):
 		c := plugin.Cause{Fact: f.Def.Name, To: fmtCause(r.value)}
 		if f.Has && !f.Provisional {
 			c.From = fmtCause(f.Value)
@@ -768,16 +789,22 @@ func (e *Engine) convert(f *fact, raw any) (any, error) {
 		v = out
 	}
 	if f.Def.Kind == config.SrcImport {
-		kind := value.Kind(v)
-		if f.Def.Type != "" && f.Def.Type != "dyn" && f.Def.Type != kind {
-			if n, ok := convertNumber(v, f.Def.Type); ok {
-				return n, nil
-			}
-			return nil, fmt.Errorf("expected %s, got %s", f.Def.Type, kind)
+		if n, ok := fitImport(f.Def.Type, v); ok {
+			return n, nil
 		}
-		return v, nil
+		return nil, fmt.Errorf("expected %s, got %s", f.Def.Type, value.Kind(v))
 	}
 	return value.Coerce(v, f.Def.Type)
+}
+
+// fitImport checks an imported value against a declared type, converting
+// between numeric kinds only when nothing is lost.
+func fitImport(typ string, v any) (any, bool) {
+	kind := value.Kind(v)
+	if typ == "" || typ == "dyn" || typ == kind {
+		return v, true
+	}
+	return convertNumber(v, typ)
 }
 
 // convertNumber converts a number to another numeric kind when nothing is
@@ -863,7 +890,7 @@ func (e *Engine) confirmReading(f *fact, r reading) {
 		reason = "confirmed"
 	case !f.Provisional && r.provisional:
 		reason = "value is now provisional"
-	case f.Def.Kind == config.SrcImport && f.Def.TransProg == nil && !f.Changed.Equal(r.changed),
+	case f.Def.Kind == config.SrcImport && (f.Def.TransProg == nil || !f.real) && !f.Changed.Equal(r.changed),
 		f.Def.Kind != config.SrcImport && !r.changed.IsZero() && !f.Changed.Equal(r.changed):
 		reason = "reported change time changed"
 	}
@@ -876,13 +903,14 @@ func (e *Engine) confirmReading(f *fact, r reading) {
 	// An import with a transform adopts the exporter's change time only
 	// when its transformed value changes, which is not the case here.
 	if f.Def.Kind == config.SrcImport {
-		if f.Def.TransProg == nil {
+		if f.Def.TransProg == nil || !f.real {
 			f.Changed = r.changed
 		}
 	} else if !r.changed.IsZero() {
 		f.Changed = r.changed
 	}
 	f.Value, f.Provisional, f.pending = r.value, r.provisional, nil
+	f.real = f.real || !r.provisional
 }
 
 // setBy is set for a change made by something other than the fact's source,
@@ -906,9 +934,10 @@ func (e *Engine) storeReading(f *fact, r reading, t time.Time, by string) {
 		f.Changed = r.changed
 	case !r.changed.IsZero():
 		f.Changed = r.changed
-	case f.Has && !f.Provisional && !r.provisional:
+	case f.Has && !f.Provisional:
 		f.Changed = t
 	}
+	f.real = f.real || !r.provisional
 	if f.Has && !f.Provisional {
 		c.From = fmtCause(f.Value)
 		slog.Info("fact changed", "fact", f.Def.Name, "from", value.Format(f.Value), "to", value.Format(r.value))

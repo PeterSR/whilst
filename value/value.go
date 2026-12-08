@@ -280,10 +280,6 @@ func Kind(v any) string {
 		return "double"
 	case string:
 		return "string"
-	case time.Time:
-		return "timestamp"
-	case time.Duration:
-		return "duration"
 	case []any:
 		return "list"
 	case map[string]any:

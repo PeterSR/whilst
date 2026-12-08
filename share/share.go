@@ -204,6 +204,10 @@ func unmarshal[T any](data json.RawMessage) (T, error) {
 // it records the value and change time but does not count an occurrence.
 // Occurrences delivered through OnOccurrence go through Occurrence instead.
 func Update(fact string, e Exported) plugin.Update {
+	if !e.Has && e.Event {
+		// An event that has not occurred is a state, not a failure.
+		return plugin.Update{Fact: fact, Gone: e.Name + " has not occurred yet"}
+	}
 	if !e.Has {
 		return plugin.Update{Fact: fact, Gone: fmt.Sprintf("export %q has no value", e.Name)}
 	}

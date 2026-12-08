@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -373,6 +374,131 @@ func TestImportSourceErrorSurvivesSettle(t *testing.T) {
 	cancel()
 	<-done
 	if f.Error != "no such exporter" {
+		t.Fatalf("error = %q", f.Error)
+	}
+}
+
+func TestTransformedInitialKeepsExporterTime(t *testing.T) {
+	e := engine.New(compileSharing(t, `
+[fact.with]
+import = { from = "up", fact = "ac" }
+type = "bool"
+transform = "!value"
+initial = true
+[fact.plain]
+import = { from = "up", fact = "ac" }
+type = "bool"
+initial = false
+`), engine.Deps{})
+	exp := auditT0.Add(-10 * time.Minute)
+	e.Apply(plugin.Update{Fact: "with", Value: false, Changed: exp}, auditT0)
+	e.Apply(plugin.Update{Fact: "plain", Value: false, Changed: exp}, auditT0)
+	e.Evaluate(auditT0)
+	for _, n := range []string{"with", "plain"} {
+		if f := sharedFact(t, e, n); !f.Changed.Equal(exp) || f.Provisional {
+			t.Errorf("%s: %+v", n, f)
+		}
+	}
+	// After the first real reading an equal transformed value keeps it.
+	later := auditT0.Add(time.Minute)
+	e.Apply(plugin.Update{Fact: "with", Value: false, Changed: later}, later)
+	if f := sharedFact(t, e, "with"); !f.Changed.Equal(exp) {
+		t.Errorf("equal transformed value moved Changed: %+v", f)
+	}
+}
+
+func TestLocalProvisionalChangeSetsChanged(t *testing.T) {
+	e := engine.New(compileSharing(t, "[fact.x]\ncommand='x'\n"), engine.Deps{})
+	e.Apply(plugin.Update{Fact: "x", Value: "a"}, auditT0)
+	t2 := auditT0.Add(time.Hour)
+	e.Apply(plugin.Update{Fact: "x", Value: "c", Provisional: true}, t2)
+	e.Apply(plugin.Update{Fact: "x", Value: "c"}, t2.Add(5*time.Second))
+	if f := sharedFact(t, e, "x"); !f.Changed.Equal(t2) || f.Provisional {
+		t.Fatalf("%+v", f)
+	}
+}
+
+func TestRestoredGuessWithSourceError(t *testing.T) {
+	comp := compileSharing(t, "settle = \"20ms\"\n[fact.x]\nimport = \"up\"\n")
+	path := filepath.Join(t.TempDir(), "s.json")
+	e := engine.New(comp, engine.Deps{StatePath: path, BootID: "b"})
+	e.Apply(plugin.Update{Fact: "x", Value: "a", Changed: auditT0}, auditT0)
+	e.Evaluate(auditT0)
+	e = engine.New(comp, engine.Deps{StatePath: path, BootID: "b",
+		NewSource: func(*config.Fact) (plugin.Source, error) { return nil, errors.New("no such exporter") }})
+	if err := e.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+	var f engine.FactStatus
+	e.Do(func() { f = sharedFact(t, e, "x") })
+	cancel()
+	<-done
+	if f.HasValue || f.Error != "no such exporter" {
+		t.Fatalf("%+v", f)
+	}
+}
+
+func TestRestoreIgnoresGuessFromOtherExporter(t *testing.T) {
+	a := compileSharing(t, "[fact.x]\nimport = \"one\"\n")
+	b := compileSharing(t, "[fact.x]\nimport = \"two\"\n")
+	path := filepath.Join(t.TempDir(), "s.json")
+	e := engine.New(a, engine.Deps{StatePath: path, BootID: "b"})
+	e.Apply(plugin.Update{Fact: "x", Value: "a", Changed: auditT0}, auditT0)
+	e.Evaluate(auditT0)
+	e = engine.New(b, engine.Deps{StatePath: path, BootID: "b"})
+	if err := e.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if f := sharedFact(t, e, "x"); f.HasValue {
+		t.Fatalf("guess from another exporter restored: %+v", f)
+	}
+}
+
+func TestReloadImportGuessMustFitStrictly(t *testing.T) {
+	old := compileSharing(t, "[fact.x]\nimport = \"up\"\n")
+	next := compileSharing(t, "[fact.x]\nimport = \"up\"\ntype = \"bool\"\n")
+	e := engine.New(old, engine.Deps{})
+	e.Apply(plugin.Update{Fact: "x", Value: "yes"}, auditT0)
+	e.Reload(next)
+	if f := sharedFact(t, e, "x"); f.HasValue {
+		t.Fatalf("a string was coerced to bool across a reload: %+v", f)
+	}
+}
+
+func TestNeverOccurredEventIsNeutral(t *testing.T) {
+	u := share.Update("b", engine.Exported{Name: "b", Event: true})
+	if u.Gone != "b has not occurred yet" {
+		t.Fatalf("gone = %q", u.Gone)
+	}
+	if u := share.Update("b", engine.Exported{Name: "b"}); u.Gone == "b has not occurred yet" || u.Gone == "" {
+		t.Fatalf("non-event gone = %q", u.Gone)
+	}
+}
+
+type failSource struct{}
+
+func (failSource) Start(context.Context, func(plugin.Update)) error {
+	return plugin.Permanent(errors.New("boom"), "give up")
+}
+func (failSource) Refresh()         {}
+func (failSource) Describe() string { return "fail" }
+
+func TestImportStartErrorSurvivesSettle(t *testing.T) {
+	comp := compileSharing(t, "settle = \"20ms\"\n[fact.x]\nimport = \"up\"\n")
+	e := engine.New(comp, engine.Deps{NewSource: func(*config.Fact) (plugin.Source, error) { return failSource{}, nil }})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+	var f engine.FactStatus
+	e.Do(func() { f = sharedFact(t, e, "x") })
+	cancel()
+	<-done
+	if !strings.Contains(f.Error, "cannot start source") {
 		t.Fatalf("error = %q", f.Error)
 	}
 }

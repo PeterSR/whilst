@@ -99,6 +99,9 @@ func (e *Engine) Restore() error {
 		}
 		v := value.FromJSON(fs.Value)
 		if f.Def.Kind == config.SrcImport {
+			if !defMatches(fs.Def, f.Def) {
+				continue // a guess must not come from another exporter
+			}
 			changed := fs.Changed
 			if len(fs.Shared) > 0 {
 				entry, err := share.Decode(fs.Shared)
@@ -111,7 +114,8 @@ func (e *Engine) Restore() error {
 				}
 				v, changed = entry.Value, entry.Changed
 			}
-			if kind := f.Def.Type; kind == "" || kind == "dyn" || kind == value.Kind(v) {
+			if n, ok := fitImport(f.Def.Type, value.Normalize(v)); ok {
+				v = n
 				// The importer may have missed updates while it was
 				// stopped, even within the same boot.
 				f.Value, f.Has, f.Provisional, f.Changed = v, true, true, changed

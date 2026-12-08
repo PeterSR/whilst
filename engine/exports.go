@@ -32,7 +32,7 @@ func (e *Engine) Exports() []Exported {
 
 func exportedFact(f *fact) Exported {
 	return Exported{
-		Name: f.Def.Name, Has: f.Has, Value: copySharedValue(f.Value, nil),
+		Name: f.Def.Name, Has: f.Has, Value: copySharedValue(f.Value),
 		Changed: f.Changed, Provisional: f.Provisional,
 		Type: cmp.Or(f.Def.Type, "dyn"), Event: f.Def.Event,
 	}
@@ -54,7 +54,7 @@ func (e *Engine) publishExports() {
 			!old.Changed.Equal(entry.Changed) || old.Provisional != entry.Provisional ||
 			old.Type != entry.Type || old.Event != entry.Event {
 			update := entry
-			update.Value = copySharedValue(entry.Value, nil)
+			update.Value = copySharedValue(entry.Value)
 			changed = append(changed, update)
 		}
 		delete(previous, entry.Name)
@@ -70,26 +70,22 @@ func (e *Engine) publishExports() {
 	}
 }
 
-// copySharedValue copies the list and map types shared by the engine. A
-// leaf conversion is used for imports submitted as plain Go values.
-func copySharedValue(v any, leaf func(any) any) any {
+// copySharedValue copies the list and map types shared by the engine.
+func copySharedValue(v any) any {
 	switch x := v.(type) {
 	case []any:
 		list := make([]any, len(x))
 		for i, entry := range x {
-			list[i] = copySharedValue(entry, leaf)
+			list[i] = copySharedValue(entry)
 		}
 		return list
 	case map[string]any:
 		m := make(map[string]any, len(x))
 		for k, entry := range x {
-			m[k] = copySharedValue(entry, leaf)
+			m[k] = copySharedValue(entry)
 		}
 		return m
 	default:
-		if leaf != nil {
-			return leaf(v)
-		}
 		return v
 	}
 }
