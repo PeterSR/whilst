@@ -187,6 +187,18 @@ type fact struct {
 	entered time.Time
 }
 
+// noteReal updates the first-reading flag from a stored or confirmed
+// reading. For a read fact it is sticky; for a derived fact it says whether
+// the current value was computed from confirmed inputs.
+func (f *fact) noteReal(r reading) {
+	real := !r.provisional && !r.guessed
+	if f.Def.Kind == config.SrcExpr {
+		f.real = real
+	} else {
+		f.real = f.real || real
+	}
+}
+
 type reading struct {
 	value       any
 	changed     time.Time
@@ -924,7 +936,7 @@ func (e *Engine) confirmReading(f *fact, r reading) {
 		f.Changed = r.changed
 	}
 	f.Value, f.Provisional, f.pending = r.value, r.provisional, nil
-	f.real = f.real || (!r.provisional && !r.guessed)
+	f.noteReal(r)
 }
 
 // setBy is set for a change made by something other than the fact's source,
@@ -948,12 +960,13 @@ func (e *Engine) storeReading(f *fact, r reading, t time.Time, by string) {
 		f.Changed = r.changed
 	case !r.changed.IsZero():
 		f.Changed = r.changed
-	case f.Has && (!f.Provisional || f.real):
+	case f.Has && (!f.Provisional || (f.real && f.Def.Kind != config.SrcExpr)):
 		// Replacing a guess is no change, but only before the first real
-		// reading: after that, any new value is one.
+		// reading: after that, any new value is one. A derived fact has no
+		// such memory: replacing a value computed from a guess never counts.
 		f.Changed = t
 	}
-	f.real = f.real || (!r.provisional && !r.guessed)
+	f.noteReal(r)
 	if f.Has && !f.Provisional {
 		c.From = fmtCause(f.Value)
 		slog.Info("fact changed", "fact", f.Def.Name, "from", value.Format(f.Value), "to", value.Format(r.value))

@@ -636,3 +636,45 @@ func TestDebouncedExprGenuineChangeRecorded(t *testing.T) {
 		t.Fatalf("genuine change not recorded: %+v", f)
 	}
 }
+
+// A derived value that turns into a guess never counts as a change, even
+// when an earlier value of it was computed from confirmed inputs by
+// short-circuiting.
+func TestDerivedGuessAfterShortCircuitIsNotChange(t *testing.T) {
+	src := `
+[fact.a]
+command = 'a'
+type = 'int'
+[fact.b]
+command = 'b'
+type = 'int'
+[fact.g]
+command = 'g'
+type = 'bool'
+initial = true
+[fact.x]
+expr = 'a > 5'
+[fact.z]
+expr = 'g && b > 0'
+[fact.w]
+expr = 'x && z'
+`
+	e := engine.New(compileSharing(t, src), engine.Deps{})
+	e.Apply(plugin.Update{Fact: "a", Value: int64(1)}, auditT0)
+	e.Evaluate(auditT0)
+	t1 := auditT0.Add(time.Minute)
+	e.Apply(plugin.Update{Fact: "a", Value: int64(9)}, t1)
+	e.Evaluate(t1)
+	t2 := t1.Add(time.Minute)
+	e.Apply(plugin.Update{Fact: "b", Value: int64(1)}, t2)
+	e.Evaluate(t2)
+	if f := sharedFact(t, e, "w"); !f.Changed.IsZero() || f.Value != true {
+		t.Fatalf("at t2: %+v", f)
+	}
+	t3 := t2.Add(time.Minute)
+	e.Apply(plugin.Update{Fact: "g", Value: true}, t3)
+	e.Evaluate(t3)
+	if f := sharedFact(t, e, "w"); !f.Changed.IsZero() || f.Provisional {
+		t.Fatalf("after confirmation: %+v", f)
+	}
+}
