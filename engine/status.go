@@ -117,6 +117,8 @@ func (e *Engine) Snapshot() Status {
 		}
 		if f.src != nil {
 			fs.Source = f.src.Describe()
+		} else if spec, ok := f.Def.Spec.(config.ImportSpec); ok {
+			fs.Source = fmt.Sprintf("%s from %s", spec.Fact, spec.From)
 		} else if f.Def.Expr != "" {
 			fs.Source = f.Def.Expr
 		}

@@ -23,11 +23,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/PeterSR/whilst/config"
 )
 
-// Update carries a new raw value for a fact, or the error from reading it.
+// Update carries a raw value, an error reading it, or a loss of availability.
 type Update struct {
 	Fact  string
 	Value any
@@ -35,6 +36,15 @@ type Update struct {
 	// Seq orders updates from one source: the engine drops an update with a
 	// lower Seq than one it already applied. Zero means unordered.
 	Seq int64
+	// Changed supplies the value's change time, including on a first reading.
+	// Zero uses the engine's local timing rules.
+	Changed time.Time
+	// Provisional keeps this value as a guess. An equal confirmed reading
+	// clears the guess without counting as a value change.
+	Provisional bool
+	// Gone clears the fact's value and supplies the reason shown in status.
+	// It takes precedence over Err, which alone leaves the value in place.
+	Gone string
 }
 
 // Source produces updates for one fact.

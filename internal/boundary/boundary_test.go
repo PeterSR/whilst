@@ -120,7 +120,7 @@ func TestConfigWithoutCEL(t *testing.T) {
 	if !ok {
 		t.Skip("cannot find the go command")
 	}
-	light := []string{"./config", "./plugin", "./value", "./ident"}
+	light := []string{"./config", "./plugin", "./value", "./ident", "./share"}
 	cmd := exec.Command(gobin, append([]string{"list", "-deps"}, light...)...)
 	cmd.Dir = filepath.Join("..", "..")
 	out, err := cmd.Output()

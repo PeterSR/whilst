@@ -13,9 +13,9 @@
 // Batch (and the function Batch returns).
 //
 // These must run on the engine goroutine, so from any other goroutine wrap
-// them in Do: Ensure, EnsureNow, Release, Snapshot, Reload, SetConfigError,
-// RefreshAll, Apply and Evaluate. Restore runs before Run, on the goroutine
-// that will call Run (or one that hands over to it, such as by starting it).
+// them in Do: Ensure, EnsureNow, Release, Snapshot, Exports, Reload,
+// SetConfigError, RefreshAll, Apply and Evaluate. Restore runs before Run,
+// on the goroutine that will call Run (or one that starts it).
 // New, Compile and Outputs need no engine goroutine: Compile reads only its
 // arguments, so a new config can be loaded and compiled anywhere and then
 // applied with Do(func() { e.Reload(comp) }).
@@ -36,8 +36,7 @@
 //   - Runner.Run: on the engine goroutine.
 //   - Lifetimes.Watch and Alive: on the engine goroutine (from Ensure); the
 //     gone callback may be called from any goroutine.
-//   - Deps.NewSource: on the engine goroutine, when Run starts and on
-//     Reload.
+//   - Deps.NewSource, OnExport and OnOccurrence: on the engine goroutine.
 package engine
 
 import (
@@ -45,6 +44,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -68,6 +68,14 @@ type Deps struct {
 	NewSource func(*config.Fact) (plugin.Source, error)
 	Outputs   []plugin.Output
 	Actions   plugin.Runner
+	// OnExport receives the first evaluated snapshot and later changes.
+	// Removed exports are reported with Has false. It runs on the engine
+	// goroutine after evaluation and must not block or call Do.
+	OnExport func([]Exported)
+	// OnOccurrence receives each occurrence of an exported event fact.
+	// It runs on the engine goroutine as the update is applied and must
+	// not block or call Do.
+	OnOccurrence func(Exported)
 	// StatePath is where state is persisted; empty disables persistence.
 	StatePath string
 	// BootID identifies the current boot; see the state file. Values
@@ -94,6 +102,9 @@ type Engine struct {
 	rules   []*rule // config rules, highest priority first
 	temps   []*rule
 	outputs []plugin.Output
+	// Only config rules can be exported.
+	exportRules map[string]*rule
+	lastExports []Exported
 
 	ch       chan func()
 	stopped  chan struct{} // closed when Run returns
@@ -152,6 +163,8 @@ type fact struct {
 	pending *pending
 	src     plugin.Source
 	lastSeq int64 // highest Update.Seq applied
+	// reported means an import received a usable value or a Gone update.
+	reported bool
 	// occurred counts occurrences of an event fact not yet evaluated.
 	occurred int
 	// transErr holds, per transition of a state machine, why its
@@ -166,9 +179,15 @@ type fact struct {
 	entered time.Time
 }
 
+type reading struct {
+	value       any
+	changed     time.Time
+	provisional bool
+}
+
 type pending struct {
-	value any
-	due   time.Time
+	reading
+	due time.Time
 }
 
 // rule is a rule's runtime state.
@@ -235,6 +254,11 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 		old, ok := oldFacts[name]
 		carry := ok && old.Has && old.Def.Kind == d.Kind
 		switch {
+		case ok && d.Kind == config.SrcImport && old.Def.Kind == d.Kind &&
+			defKey(old.Def) == defKey(d) && old.Def.Event == d.Event:
+			f.Value, f.Has, f.Provisional = old.Value, old.Has, old.Provisional
+			f.Changed, f.Updated, f.Err = old.Changed, old.Updated, old.Err
+			f.reported, f.occurred = old.reported, old.occurred
 		case carry && d.Kind == config.SrcStateMachine:
 			// A state machine keeps its state while the state exists.
 			if s, ok := old.Value.(string); ok && slices.Contains(d.States, s) {
@@ -275,6 +299,7 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 		prev[r.Def.Name] = r
 	}
 	e.rules = nil
+	e.exportRules = map[string]*rule{}
 	for _, d := range comp.Rules {
 		r := &rule{Def: d}
 		if old, ok := prev[d.Name]; ok && (d.On == "") == (old.Def.On == "") {
@@ -284,6 +309,9 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 			r.Cause, r.lingerCause, r.Fired = old.Cause, old.lingerCause, old.Fired
 		}
 		e.rules = append(e.rules, r)
+		if name := "rule:" + d.Name; slices.Contains(comp.Config.Exports, name) {
+			e.exportRules[name] = r
+		}
 	}
 }
 
@@ -357,10 +385,14 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 		}
 		t := now()
-		if !e.settled && (len(e.waiting) == 0 || !t.Before(e.settleBy)) {
-			if len(e.waiting) > 0 {
+		if len(e.waiting) > 0 && !t.Before(e.settleBy) {
+			if !e.settled {
 				slog.Warn("starting before every source reported", "waiting", sortedSet(e.waiting))
 			}
+			e.expireImports(t)
+			clear(e.waiting)
+		}
+		if !e.settled && len(e.waiting) == 0 {
 			e.settled = true
 			e.dirty = true
 			e.reasons = append(e.reasons, "whilst started")
@@ -379,6 +411,9 @@ func (e *Engine) Run(ctx context.Context) error {
 			// time; wake for the latter rather than for a wake-up that
 			// has to wait anyway.
 			wake = batchEnd
+		}
+		if len(e.waiting) > 0 && e.settleBy.After(t) && (wake.IsZero() || e.settleBy.Before(wake)) {
+			wake = e.settleBy
 		}
 		if !timer.Stop() {
 			select {
@@ -403,6 +438,9 @@ func (e *Engine) startSources() {
 	gen := e.gen
 	for _, name := range e.comp.Config.FactOrder {
 		f := e.facts[name]
+		if f.Def.Kind == config.SrcImport && !f.reported {
+			e.waiting[name] = true
+		}
 		if e.deps.NewSource == nil {
 			continue
 		}
@@ -416,7 +454,7 @@ func (e *Engine) startSources() {
 			continue
 		}
 		f.src = src
-		if f.Def.Rereadable() {
+		if f.Def.Rereadable() && f.Def.Kind != config.SrcImport {
 			// A source that may never report (a signal) is not waited for.
 			e.waiting[name] = true
 		}
@@ -463,6 +501,18 @@ func (e *Engine) startSources() {
 				delay = min(delay*2, 5*time.Minute)
 			}
 		}(name, src, e.srcCtx)
+	}
+}
+
+// expireImports removes guesses for imports that never reported. After a
+// reload the same deadline applies only to new or unreported imports.
+func (e *Engine) expireImports(t time.Time) {
+	for _, name := range sortedSet(e.waiting) {
+		f := e.facts[name]
+		if f.Def.Kind == config.SrcImport {
+			spec := f.Def.Spec.(config.ImportSpec)
+			e.gone(f, spec.From+" has not reported", t)
+		}
 	}
 }
 
@@ -579,7 +629,15 @@ func (e *Engine) Apply(u plugin.Update, t time.Time) {
 		}
 		f.lastSeq = u.Seq
 	}
-	delete(e.waiting, u.Fact)
+	imported := f.Def.Kind == config.SrcImport
+	if !imported || u.Gone != "" || u.Err == nil {
+		delete(e.waiting, u.Fact)
+	}
+	if u.Gone != "" {
+		f.reported = imported
+		e.gone(f, u.Gone, t)
+		return
+	}
 	if u.Err != nil {
 		if f.Err != u.Err.Error() {
 			slog.Warn("cannot read fact", "fact", u.Fact, "error", u.Err)
@@ -588,8 +646,20 @@ func (e *Engine) Apply(u plugin.Update, t time.Time) {
 		e.dirty = true
 		return
 	}
-	v, err := e.convert(f, value.Normalize(u.Value))
+	raw := u.Value
+	if imported {
+		raw = copySharedValue(raw, normalizeImportLeaf)
+	} else {
+		raw = value.Normalize(raw)
+	}
+	v, err := e.convert(f, raw)
 	if err != nil {
+		if imported {
+			f.reported = true
+			spec := f.Def.Spec.(config.ImportSpec)
+			e.gone(f, fmt.Sprintf("import %s from %s: %v", spec.Fact, spec.From, err), t)
+			return
+		}
 		f.Err = err.Error()
 		e.dirty = true
 		return
@@ -599,22 +669,48 @@ func (e *Engine) Apply(u plugin.Update, t time.Time) {
 		e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(v), Reason: "read again after an error"})
 	}
 	f.Err = ""
+	f.reported = imported
+	r := reading{value: v, changed: u.Changed.Round(0), provisional: u.Provisional}
+	if imported && r.changed.IsZero() && f.Changed.IsZero() {
+		r.changed = t
+	}
 	if f.Def.Event {
-		e.occur(f, v, t)
+		e.occur(f, r, t)
 		return
 	}
-	e.offer(f, v, t)
+	e.offerReading(f, r, t)
+}
+
+// gone clears only this fact and any pending reading for it.
+func (e *Engine) gone(f *fact, reason string, t time.Time) {
+	f.Updated = t
+	if f.Has || f.pending != nil || f.Err != reason {
+		cause := plugin.Cause{Fact: f.Def.Name, To: fmtCause(nil), Reason: reason}
+		if f.Has {
+			cause.From = fmtCause(f.Value)
+		}
+		e.note(cause)
+		e.dirty = true
+	}
+	f.Has, f.Value, f.Provisional = false, nil, false
+	f.Changed, f.Err, f.pending = time.Time{}, reason, nil
 }
 
 // occur records an occurrence of an event fact: it counts even when the
 // value is the same as before.
-func (e *Engine) occur(f *fact, v any, t time.Time) {
-	f.Value, f.Has, f.Provisional = v, true, false
-	f.Changed, f.Updated = t, t
+func (e *Engine) occur(f *fact, r reading, t time.Time) {
+	f.Value, f.Has, f.Provisional = r.value, true, r.provisional
+	f.Changed, f.Updated = r.changed, t
+	if f.Changed.IsZero() {
+		f.Changed = t
+	}
 	f.occurred++
 	e.dirty = true
-	e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(v), Event: true})
-	slog.Info("event", "fact", f.Def.Name, "value", value.Format(v))
+	e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(r.value), Event: true})
+	slog.Info("event", "fact", f.Def.Name, "value", value.Format(r.value))
+	if e.deps.OnOccurrence != nil && slices.Contains(e.comp.Config.Exports, f.Def.Name) {
+		e.deps.OnOccurrence(exportedFact(f))
+	}
 }
 
 // note records a change, for the causes of the next evaluation.
@@ -625,58 +721,82 @@ func (e *Engine) note(c plugin.Cause) {
 	e.changes = append(e.changes, c)
 }
 
-// convert applies a fact's transform and declared type to a raw value.
+// convert applies a fact's transform and checks its declared type.
 func (e *Engine) convert(f *fact, raw any) (any, error) {
 	v := raw
 	if p := f.Def.TransProg; p != nil {
 		out, err := p.Eval(map[string]any{"value": raw}, nil)
 		if err != nil {
+			if f.Def.Kind == config.SrcImport {
+				return nil, fmt.Errorf("transform of %s value for %s fact: %w", value.Kind(raw), cmp.Or(f.Def.Type, "dyn"), err)
+			}
 			return nil, fmt.Errorf("transform: %w", err)
 		}
 		v = out
+	}
+	if f.Def.Kind == config.SrcImport {
+		kind := value.Kind(v)
+		if f.Def.Type != "" && f.Def.Type != "dyn" && f.Def.Type != kind {
+			return nil, fmt.Errorf("expected %s, got %s", f.Def.Type, kind)
+		}
+		return v, nil
 	}
 	return value.Coerce(v, f.Def.Type)
 }
 
 // offer proposes a new value, honouring debounce.
 func (e *Engine) offer(f *fact, v any, t time.Time) {
+	e.offerReading(f, reading{value: v}, t)
+}
+
+func (e *Engine) offerReading(f *fact, r reading, t time.Time) {
 	f.Updated = t
-	if f.Has && value.Equal(f.Value, v) {
-		// Keep the fresh value: equal numbers may differ in kind (80 and
-		// 80.0) after a round trip through the state file.
-		f.Value = v
-		if f.pending != nil {
-			f.pending = nil
-			e.dirty = true
-		}
-		if f.Provisional {
-			f.Provisional = false
-			e.dirty = true
-			e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(v), Reason: "confirmed"})
-		}
+	if f.Has && value.Equal(f.Value, r.value) {
+		e.confirmReading(f, r)
 		return
 	}
 	if d := f.Def.Debounce; d > 0 && f.Has {
 		switch {
 		case f.pending == nil:
-			f.pending = &pending{value: v, due: t.Add(d)}
+			f.pending = &pending{reading: r, due: t.Add(d)}
 			e.dirty = true
 		case f.Provisional:
 			// Replacing a guess: the first reading that differs starts
 			// the clock, and whatever is current when it runs out is
 			// taken. A fact that keeps changing still gets confirmed.
-			f.pending.value = v
-		case !value.Equal(f.pending.value, v):
-			f.pending = &pending{value: v, due: t.Add(d)}
+			f.pending.reading = r
+		case !value.Equal(f.pending.value, r.value):
+			f.pending = &pending{reading: r, due: t.Add(d)}
 			e.dirty = true
+		default:
+			f.pending.reading = r
 		}
 		return
 	}
-	e.set(f, v, t)
+	e.storeReading(f, r, t, "")
 }
 
-// set stores a value and records the change.
-func (e *Engine) set(f *fact, v any, t time.Time) bool { return e.setBy(f, v, t, "") }
+func (e *Engine) confirmReading(f *fact, r reading) {
+	var reason string
+	switch {
+	case f.Provisional && !r.provisional:
+		reason = "confirmed"
+	case !f.Provisional && r.provisional:
+		reason = "value is now provisional"
+	case !r.changed.IsZero() && !f.Changed.Equal(r.changed):
+		reason = "reported change time changed"
+	}
+	if reason != "" {
+		e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(r.value), Reason: reason})
+	}
+	if reason != "" || f.pending != nil || !reflect.DeepEqual(f.Value, r.value) {
+		e.dirty = true
+	}
+	if !r.changed.IsZero() {
+		f.Changed = r.changed
+	}
+	f.Value, f.Provisional, f.pending = r.value, r.provisional, nil
+}
 
 // setBy is set for a change made by something other than the fact's source,
 // named in by (see plugin.Cause.By).
@@ -686,18 +806,28 @@ func (e *Engine) setBy(f *fact, v any, t time.Time, by string) bool {
 		f.Provisional = false
 		return false
 	}
-	c := plugin.Cause{Fact: f.Def.Name, To: fmtCause(v), By: by}
-	if f.Has && !f.Provisional {
+	e.storeReading(f, reading{value: v}, t, by)
+	return true
+}
+
+func (e *Engine) storeReading(f *fact, r reading, t time.Time, by string) {
+	f.pending = nil
+	c := plugin.Cause{Fact: f.Def.Name, To: fmtCause(r.value), By: by}
+	switch {
+	case !r.changed.IsZero():
+		f.Changed = r.changed
+	case f.Has && !f.Provisional && !r.provisional:
 		f.Changed = t
+	}
+	if f.Has && !f.Provisional {
 		c.From = fmtCause(f.Value)
-		slog.Info("fact changed", "fact", f.Def.Name, "from", value.Format(f.Value), "to", value.Format(v))
+		slog.Info("fact changed", "fact", f.Def.Name, "from", value.Format(f.Value), "to", value.Format(r.value))
 	} else {
-		slog.Info("fact read", "fact", f.Def.Name, "value", value.Format(v))
+		slog.Info("fact read", "fact", f.Def.Name, "value", value.Format(r.value))
 	}
 	e.note(c)
-	f.Value, f.Has, f.Provisional = v, true, false
+	f.Value, f.Has, f.Provisional = r.value, true, r.provisional
 	e.dirty = true
-	return true
 }
 
 // vars returns the current fact values for CEL.
@@ -728,7 +858,7 @@ func (e *Engine) ctx(t time.Time) *expr.Context {
 func (e *Engine) Evaluate(t time.Time) {
 	for _, f := range e.facts {
 		if f.pending != nil && !t.Before(f.pending.due) {
-			e.set(f, f.pending.value, t)
+			e.storeReading(f, f.pending.reading, t, "")
 		}
 		f.steps = -1
 	}
@@ -844,6 +974,7 @@ func (e *Engine) Evaluate(t time.Time) {
 	e.changes, e.reasons, e.lastEval = nil, nil, t
 	e.save(false)
 	e.schedule(t)
+	e.publishExports()
 }
 
 // fireOn runs the rules with on whose event occurred since the last

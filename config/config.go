@@ -4,9 +4,8 @@
 // tables can carry output keys known only to the engine, and so that every
 // unknown key is reported instead of silently ignored.
 //
-// The core parses expr, state and state_machine facts, rules and set actions. Every other
-// fact source kind and action kind comes from the application, through a
-// Registry.
+// The core parses expr, state, state_machine and import facts, rules and
+// set actions. Other fact and action kinds come through a Registry.
 package config
 
 import (
@@ -37,6 +36,8 @@ type Config struct {
 	// FactOrder lists fact names in the order they were declared.
 	FactOrder []string
 	Rules     []*Rule
+	// Exports lists the fact and rule names to share, without duplicates.
+	Exports []string
 	// Tick is how often expressions that depend on the clock are re-evaluated.
 	Tick time.Duration
 	// Settle is how long to wait at start for every source to report before
@@ -55,6 +56,7 @@ const (
 	SrcExpr         = "expr"
 	SrcState        = "state"
 	SrcStateMachine = "state_machine"
+	SrcImport       = "import"
 )
 
 // Fact is one declared fact. Facts are built by Load and Parse, which set
@@ -63,7 +65,7 @@ const (
 type Fact struct {
 	Name   string
 	Origin string // file that declared it
-	Kind   string // a registered kind, SrcExpr or SrcState
+	Kind   string // a registered or core kind
 	Type   string // one of value.Kinds(), "" meaning dyn
 
 	Initial    any
@@ -71,8 +73,7 @@ type Fact struct {
 	Transform  string
 	Debounce   time.Duration
 
-	// Spec is the parsed source of a registered kind; nil for expr and
-	// state facts.
+	// Spec holds the parsed source for an import or registered kind.
 	Spec FactSpec
 	Expr string
 	// States lists the allowed values of a state fact; nil allows any value.
@@ -88,7 +89,7 @@ type Fact struct {
 }
 
 // Rereadable reports whether the fact gets a real reading on its own soon
-// after start (see FactKind.Rereadable). expr facts do; state facts do not.
+// after start (see FactKind.Rereadable). This includes expr and import facts.
 func (f *Fact) Rereadable() bool { return f.rereadable }
 
 // SourceKey identifies where the fact's value comes from (see
@@ -259,6 +260,14 @@ func (l *loader) doc(raw map[string]any, origin, dir string, top bool, depth int
 	for _, k := range sortedKeys(raw) {
 		v := raw[k]
 		switch k {
+		case "export":
+			if err := l.exports(v); err != nil {
+				return fmt.Errorf("%s: export: %w", origin, err)
+			}
+		case "import":
+			if err := l.imports(v, origin); err != nil {
+				return fmt.Errorf("%s: %w", origin, err)
+			}
 		case "include":
 			list, err := stringList(v)
 			if err != nil {
@@ -382,6 +391,10 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 	case f.Kind == SrcStateMachine:
 		delete(allowed, "debounce")
 		allowed["transitions"] = true
+	case f.Kind == SrcImport:
+		delete(allowed, "debounce")
+		allowed["transform"], allowed["event"] = true, true
+		f.rereadable = true
 	default:
 		f.rereadable = f.Kind == SrcExpr
 	}
@@ -420,8 +433,10 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 		switch {
 		case !ok:
 			return nil, fmt.Errorf("event must be true or false")
-		case b && f.rereadable:
-			// A re-read (after resume, say) would count as an occurrence.
+		case b && f.rereadable && f.Kind != SrcImport:
+			// A re-read would count as an occurrence. Imported events are
+			// occurrences pushed by the exporter, even though imports are
+			// rereadable for settling and restoring guesses.
 			return nil, fmt.Errorf("event = true needs a source that reports occurrences, such as a signal; a %s fact is read, so every re-read would count as one", f.Kind)
 		case b && f.Debounce > 0:
 			return nil, fmt.Errorf("an event fact cannot have debounce: every occurrence counts")
@@ -439,6 +454,10 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 		}
 	}
 	switch f.Kind {
+	case SrcImport:
+		if f.Spec, err = parseImport(name, src); err != nil {
+			return nil, err
+		}
 	case SrcExpr:
 		s, ok := src.(string)
 		if !ok || strings.TrimSpace(s) == "" {
@@ -742,7 +761,7 @@ func (c *Config) validate(reg *Registry) error {
 			}
 		}
 	}
-	return nil
+	return c.checkExports(names, reg)
 }
 
 // checkSets checks that set actions write state facts with allowed values.

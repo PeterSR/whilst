@@ -41,7 +41,7 @@ type TableEntry struct {
 }
 
 // coreKeys are the top-level keys the core uses itself.
-var coreKeys = []string{"include", "fact", "rule", "tick", "settle"}
+var coreKeys = []string{"include", "fact", "rule", "tick", "settle", "export", "import"}
 
 // AddTable registers an application table. It panics on a missing parser,
 // an unknown shape, or a name that is already taken, by the core or by

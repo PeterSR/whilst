@@ -30,6 +30,7 @@ func DefaultStart() time.Time { return time.Date(2026, 1, 5, 9, 0, 0, 0, time.UT
 //	at   = "0s"                 # time since start; never goes back
 //	set  = { ac = false, lid = true }
 //	fail = ["battery"]          # facts whose reading fails
+//	import = { busy = { value = true, changed = "2026-11-18T07:59:55+01:00", provisional = true } }
 //	[step.expect]
 //	matched = ["just-unplugged"]                # exactly these rules match
 //	actions = ["just-unplugged:enter:notify"]   # exactly these ran in this step (set actions are not listed)
@@ -38,7 +39,9 @@ func DefaultStart() time.Time { return time.Date(2026, 1, 5, 9, 0, 0, 0, time.UT
 //	[step.expect.facts]
 //	trip = "waiting"
 //
-// A step first advances the clock to its time (evaluating at every wake-up
+// An import reading takes a value, an optional RFC 3339 change time and
+// provisional flag, or a gone reason in place of the value. A step first
+// advances the clock to its time (evaluating at every wake-up
 // on the way), then sets its facts together and evaluates, then checks.
 // Expectations a step leaves out are not checked.
 type Scenario struct {
@@ -48,9 +51,10 @@ type Scenario struct {
 
 // Step is one step of a scenario.
 type Step struct {
-	At   time.Duration
-	Set  map[string]any
-	Fail []string
+	At      time.Duration
+	Set     map[string]any
+	Fail    []string
+	Updates []plugin.Update // applied after Set and Fail, before evaluation
 	// The expectations; nil means not checked.
 	Matched []string
 	Actions []string
@@ -64,10 +68,18 @@ type scenarioFile struct {
 }
 
 type stepFile struct {
-	At     string         `toml:"at"`
-	Set    map[string]any `toml:"set"`
-	Fail   []string       `toml:"fail"`
-	Expect *expectFile    `toml:"expect"`
+	At     string                `toml:"at"`
+	Set    map[string]any        `toml:"set"`
+	Fail   []string              `toml:"fail"`
+	Import map[string]importFile `toml:"import"`
+	Expect *expectFile           `toml:"expect"`
+}
+
+type importFile struct {
+	Value       any    `toml:"value"`
+	Changed     string `toml:"changed"`
+	Provisional bool   `toml:"provisional"`
+	Gone        string `toml:"gone"`
 }
 
 type expectFile struct {
@@ -117,6 +129,22 @@ func ParseScenario(src string) (*Scenario, error) {
 	var last time.Duration
 	for i, sf := range f.Step {
 		st := Step{Set: sf.Set, Fail: sf.Fail}
+		for _, name := range sortedKeys(sf.Import) {
+			im := sf.Import[name]
+			u := plugin.Update{Fact: name, Value: im.Value, Provisional: im.Provisional, Gone: im.Gone}
+			switch {
+			case im.Gone != "" && (im.Value != nil || im.Changed != "" || im.Provisional):
+				return nil, fmt.Errorf("step %d: import %s: gone cannot be combined with a reading", i+1, name)
+			case im.Gone == "" && im.Value == nil:
+				return nil, fmt.Errorf("step %d: import %s: needs a value or gone reason", i+1, name)
+			}
+			if im.Changed != "" {
+				if u.Changed, err = time.Parse(time.RFC3339, im.Changed); err != nil {
+					return nil, fmt.Errorf("step %d: import %s: changed: %w", i+1, name, err)
+				}
+			}
+			st.Updates = append(st.Updates, u)
+		}
 		if sf.At != "" {
 			if st.At, err = config.Duration(sf.At); err != nil {
 				return nil, fmt.Errorf("step %d: at: %w", i+1, err)
@@ -175,7 +203,7 @@ func (sc *Scenario) Run(comp *engine.Compiled, outputs []plugin.Output) ([]Failu
 				return fails, fmt.Errorf("step %d: %w", n, err)
 			}
 		}
-		if err := sim.Change(st.Set, st.Fail); err != nil {
+		if err := sim.change(st.Set, st.Fail, st.Updates); err != nil {
 			return fails, fmt.Errorf("step %d: %w", n, err)
 		}
 		if st.Matched != nil {

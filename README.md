@@ -12,7 +12,8 @@ go get github.com/PeterSR/whilst
 
 ## What the engine provides
 
-- **Facts** with types, transforms, debounce and an `initial` value, plus three kinds built in: `expr` (a CEL expression over other facts), `state` (a value only rules change, through `set` actions) and `state_machine` (states with guarded and timed transitions, each with its own actions). Facts from a registered kind can be **events**, where every occurrence counts.
+- **Facts** with types, transforms, debounce and an `initial` value. Built-in kinds include `expr` for a CEL expression over other facts, `state` for values changed by `set` actions, `state_machine` for guarded and timed transitions, and `import` for facts shared by another engine. Push sources can report **events**, where every occurrence counts.
+- **Fact sharing** between applications. An engine can publish selected facts and rule match states, and another can read them with their original change times and guess state.
 - **Rules** with a CEL `while` condition, optional `hold` (hysteresis: once on, stay on while this is true), `linger` (stay on for a while after the condition ends), `priority`, `enter` and `exit` actions, and any number of outputs. A rule with `on` runs actions once per occurrence of an event.
 - **Causes**: each rule's last change records why, from the fact that moved (through any `expr` facts and state machines in between) to time passing; status and logs show it, and an action runner can receive it.
 - **Time**: `since('fact')` in conditions, and exact wake-ups for comparisons like `since('ac') < duration('30m')`, so nothing polls. Other clock use (`hour >= 21`) is re-checked on a tick.
@@ -21,7 +22,7 @@ go get github.com/PeterSR/whilst
 - **Scenario tests**: package `whilsttest` plays fact changes against a config on a virtual clock, from Go or from TOML scenario files, and checks which rules match, what outputs hold and which actions ran.
 - **Temporary rules** added at run time (for a duration, until a time, while a condition holds, or tied to the life of a caller), and status snapshots that explain why each rule and output is in its state.
 
-[CONFIG.md](CONFIG.md) is the reference for everything the library defines in a config: `include`, `tick`, `settle`, the generic fact keys, `expr`, `state` and `state_machine` facts, event facts, rules with `on`, causes, rule keys, the `set` action, the CEL extras, reserved names and how unnamed rules are named.
+[CONFIG.md](CONFIG.md) covers the config language, including fact sharing, expressions, rule actions, and persistence.
 
 ## Plugging in an application
 
@@ -98,11 +99,33 @@ reg.AddCheck(func(c *config.Config) error {
 
 A name given twice across files is an error, as for facts, and a table set in two files is too. The parsed values are in `cfg.Tables` (`cfg.Table("resource")`, `cfg.TableValue("resource", "pg")`), and a reload carries them in the new `Compiled.Config`. A fact added with `AddFact` is parsed like one in a file, so its kind (here an application kind `pushed`, whose source sends the values) must be registered.
 
-Packages `config`, `plugin`, `value` and `ident` do not load the expression language (CEL), so a light client can read the config types without it; `engine` and `expr` do.
+Packages `config`, `plugin`, `value`, `ident` and `share` can be used without loading CEL. Packages `engine` and `expr` load it.
 
 [example_test.go](example_test.go) is a complete small application, run as a test: a fact kind whose values the application pushes in over a channel, an output that prints what it holds, and a status read while the engine runs.
 
 `BootID` matters for persistence: rule state and output state are restored only when the saved boot id equals it, so with an empty `BootID` they are never restored, and rules start fresh (and run their enter actions again) after every restart.
+
+### Sharing facts between engines
+
+The config's `export` list names facts and rule match states to publish. Applications supply the transport and use these engine APIs:
+
+| API | What it provides |
+|---|---|
+| `(*engine.Engine).Exports() []engine.Exported` | A snapshot with name, presence, value, change time, guess flag, declared type and event flag for each configured export. Call through `Do` from outside the engine goroutine. |
+| `engine.Deps.OnExport func([]engine.Exported)` | The first evaluated snapshot, then just the entries whose value, availability, change time, guess flag, type or event flag changed. A removal is sent with `Has: false`. |
+| `engine.Deps.OnOccurrence func(engine.Exported)` | Every occurrence of an exported event fact as it arrives, including repeats and occurrences grouped into one rule evaluation. Use this callback to forward live occurrences. |
+
+Both callbacks run on the engine goroutine. They must return promptly and must not call `Do`. Queue any transport I/O for another goroutine.
+
+An application supplies import sources through `Deps.NewSource`. The fact's `Spec` is a `config.ImportSpec` with `From` and `Fact`. The CEL-free `share` package exposes `Encode(share.Exported) ([]byte, error)` and `Decode([]byte) (share.Exported, error)`. `engine.Exported` is an alias of `share.Exported`. The codec preserves integers, doubles, booleans, strings, timestamps, durations, lists, maps and null. It rejects NaN and infinities.
+
+Use `share.Update(localName string, e share.Exported) plugin.Update` to feed received entries to an import. A source may supply the fields directly:
+
+- `Changed time.Time` supplies the source's change time, even on a first or equal reading. With zero, a new import uses the arrival time and ordinary facts follow their usual local change tracking.
+- `Provisional bool` marks a guess. An equal confirmed reading clears the guess without counting as a value change.
+- `Gone string` clears the value and shows the reason in status. Use it when an exporter disconnects. `Err` alone reports a read error and preserves the last value.
+
+In tests, `(*whilsttest.Sim).Apply(...plugin.Update) error` feeds source updates at the virtual clock. TOML scenarios can use `step.import` to supply a reading with a change time, a guess, or a `gone` reason.
 
 ## Talking to a running engine
 
@@ -147,7 +170,7 @@ if err != nil {
 }
 ```
 
-- **Through `Do` only**: `Ensure`, `EnsureNow`, `Release`, `Snapshot`, `Reload`, `SetConfigError`, `RefreshAll`, `Apply` and `Evaluate` must run on the engine goroutine.
+- **Through `Do` only**: `Ensure`, `EnsureNow`, `Release`, `Snapshot`, `Exports`, `Reload`, `SetConfigError`, `RefreshAll`, `Apply` and `Evaluate` must run on the engine goroutine.
 - **From any goroutine**: `Do`, `Wake` (evaluate soon), `Resumed` (the machine woke from sleep; every source re-reads) and `Batch` (hold back evaluation while updates that belong together arrive, such as two properties from one D-Bus signal reaching two sources; call the returned function when done).
 - **Before `Run`**: `Restore`. `Do` called before `Run` starts waits for it.
 - **After `Run` returns**, `Do` runs nothing and returns `false` at once, so a late request cannot hang; `Wake`, `Resumed` and the `emit` functions of sources drop what they get.

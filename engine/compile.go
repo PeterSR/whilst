@@ -182,6 +182,9 @@ func Compile(cfg *config.Config, outputs []plugin.Output) (*Compiled, error) {
 		}
 		c.Rules = append(c.Rules, d)
 	}
+	if err := c.checkExportDependencies(); err != nil {
+		return nil, err
+	}
 	c.Warnings = append(c.Warnings, eventWarnings(c)...)
 	// Higher priority first; file order breaks ties.
 	sort.SliceStable(c.Rules, func(i, j int) bool { return c.Rules[i].Priority > c.Rules[j].Priority })

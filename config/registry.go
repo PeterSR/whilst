@@ -9,8 +9,8 @@ import (
 // Registry holds what an application adds to the config language: the fact
 // source kinds and action kinds it implements, its own top-level tables and
 // checks, and where presets come from.
-// The core itself only knows expr, state and state_machine facts and the set
-// action.
+// The core provides expr, state, state_machine and import facts and the
+// set action.
 //
 // Register everything before loading a config; a Registry is not safe for
 // concurrent changes.
@@ -79,7 +79,7 @@ type FactKind struct {
 	Parse func(v any, t map[string]any) (FactSpec, error)
 }
 
-// FactSpec is a parsed fact source of a registered kind. The application
+// FactSpec is a parsed source of an import or registered kind. The application
 // builds its source from it (see engine.Deps.NewSource).
 type FactSpec interface {
 	// SourceKey identifies where the value comes from, including the kind:
@@ -121,12 +121,12 @@ type ActionKind struct {
 
 // coreFactKinds and coreActionKinds are the kinds the core implements itself.
 var (
-	coreFactKinds   = []string{SrcExpr, SrcState, SrcStateMachine}
+	coreFactKinds   = []string{SrcExpr, SrcState, SrcStateMachine, SrcImport}
 	coreActionKinds = []string{"set"}
 )
 
 // AddFactKind registers a fact source kind. Kinds are listed in messages in
-// the order they were added, before expr, state and state_machine. It panics on a missing
+// the order they were added, before the core kinds. It panics on a missing
 // parser, a name that is already taken, or a key that is another kind's name
 // (in either direction), since a table with that key would name two kinds.
 func (r *Registry) AddFactKind(k FactKind) {
@@ -195,8 +195,7 @@ func (r *Registry) AddActionKind(k ActionKind) {
 	r.actions = append(r.actions, &k)
 }
 
-// FactKindNames lists every fact kind: registered ones, then expr, state
-// and state_machine.
+// FactKindNames lists every fact kind: registered ones, then the core kinds.
 func (r *Registry) FactKindNames() []string {
 	var out []string
 	if r != nil {

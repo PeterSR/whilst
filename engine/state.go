@@ -13,6 +13,7 @@ import (
 
 	"github.com/PeterSR/whilst/config"
 	"github.com/PeterSR/whilst/plugin"
+	"github.com/PeterSR/whilst/share"
 	"github.com/PeterSR/whilst/value"
 )
 
@@ -40,6 +41,8 @@ type stateFile struct {
 type factState struct {
 	Value   any       `json:"value"`
 	Changed time.Time `json:"changed,omitzero"`
+	// Shared preserves the kinds inside a saved import's value.
+	Shared json.RawMessage `json:"shared,omitempty"`
 	// Def identifies the fact's definition (source, type, transform). A
 	// value remembered under another definition is only a guess.
 	Def string `json:"def,omitempty"`
@@ -95,6 +98,26 @@ func (e *Engine) Restore() error {
 			continue
 		}
 		v := value.FromJSON(fs.Value)
+		if f.Def.Kind == config.SrcImport {
+			changed := fs.Changed
+			if len(fs.Shared) > 0 {
+				entry, err := share.Decode(fs.Shared)
+				if err != nil {
+					slog.Warn("cannot restore import", "fact", name, "error", err)
+					continue
+				}
+				if !entry.Has {
+					continue
+				}
+				v, changed = entry.Value, entry.Changed
+			}
+			if kind := f.Def.Type; kind == "" || kind == "dyn" || kind == value.Kind(v) {
+				// The importer may have missed updates while it was
+				// stopped, even within the same boot.
+				f.Value, f.Has, f.Provisional, f.Changed = v, true, true, changed
+			}
+			continue
+		}
 		if f.Def.Kind == config.SrcStateMachine {
 			// A machine keeps its state within a boot; after a reboot it
 			// starts over in its initial state, since its timed
@@ -210,7 +233,17 @@ func (e *Engine) save(force bool) {
 	}
 	for name, f := range e.facts {
 		if f.Has && (!f.Provisional || f.Def.Kind == config.SrcState) {
-			st.Facts[name] = factState{Value: f.Value, Changed: f.Changed, Def: defKey(f.Def), Entered: f.entered}
+			fs := factState{Value: f.Value, Changed: f.Changed, Def: defKey(f.Def), Entered: f.entered}
+			if f.Def.Kind == config.SrcImport {
+				var err error
+				fs.Shared, err = share.Encode(exportedFact(f))
+				if err != nil {
+					slog.Error("cannot encode import state", "fact", name, "error", err)
+					continue
+				}
+				fs.Value = nil
+			}
+			st.Facts[name] = fs
 		}
 	}
 	for _, r := range e.rules {
@@ -312,8 +345,13 @@ func (e *Engine) Reload(comp *Compiled) {
 			e.runActions(r.Def.Name, "exit", r.Def.Exit, r.Cause, "rule "+r.Def.Name, t)
 		}
 	}
+	e.settleBy = t.Add(comp.Config.Settle)
 	e.startSources()
-	e.waiting = map[string]bool{}
+	for name := range e.waiting {
+		if e.facts[name].Def.Kind != config.SrcImport {
+			delete(e.waiting, name)
+		}
+	}
 	e.settled = true
 	e.dirty = true
 	e.configError = ""

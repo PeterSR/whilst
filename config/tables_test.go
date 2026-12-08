@@ -109,7 +109,7 @@ func TestTableErrors(t *testing.T) {
 		"root = 1\n":                                      "(inline): root must be a table, like [root]",
 		"job = [1, 2]\n":                                  "(inline): job must be an array of tables, like [[job]]",
 		"[resource]\npg = 1":                              "(inline): resource.pg must be a table",
-		"bogus = 1\n":                                     `(inline): unknown key "bogus" (expected include, fact, rule, tick, settle, resource, root or job)`,
+		"bogus = 1\n":                                     `(inline): unknown key "bogus" (expected include, fact, rule, tick, settle, export, import, resource, root or job)`,
 	} {
 		_, err := config.Parse(src, reg)
 		if err == nil || !strings.HasPrefix(err.Error(), want) {

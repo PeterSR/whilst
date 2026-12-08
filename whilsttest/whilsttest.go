@@ -85,29 +85,36 @@ func (s *Sim) Fail(facts ...string) error { return s.Change(nil, facts) }
 // Change applies read errors for the facts in fail and new values, then
 // evaluates once.
 func (s *Sim) Change(values map[string]any, fail []string) error {
-	names := make([]string, 0, len(values))
-	for n := range values {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	return s.change(values, fail, nil)
+}
+
+func (s *Sim) change(values map[string]any, fail []string, extra []plugin.Update) error {
+	updates := make([]plugin.Update, 0, len(values)+len(fail)+len(extra))
 	for _, n := range fail {
-		if err := s.check(n); err != nil {
+		updates = append(updates, plugin.Update{Fact: n, Err: fmt.Errorf("read failed (scenario)")})
+	}
+	for _, n := range sortedKeys(values) {
+		updates = append(updates, plugin.Update{Fact: n, Value: values[n]})
+	}
+	return s.Apply(append(updates, extra...)...)
+}
+
+// Apply feeds source updates at the current virtual time and evaluates once.
+// For an import, set Changed to the exporter's time, Provisional for a
+// guess, or Gone to simulate loss of availability.
+func (s *Sim) Apply(updates ...plugin.Update) error {
+	for _, u := range updates {
+		if err := s.check(u.Fact); err != nil {
 			return err
 		}
-	}
-	for _, n := range names {
-		if err := s.check(n); err != nil {
-			return err
-		}
-		if err := s.checkValue(n, values[n]); err != nil {
-			return err
+		if u.Err == nil && u.Gone == "" {
+			if err := s.checkValue(u.Fact, u.Value); err != nil {
+				return err
+			}
 		}
 	}
-	for _, n := range fail {
-		s.e.Apply(plugin.Update{Fact: n, Err: fmt.Errorf("read failed (scenario)")}, s.now)
-	}
-	for _, n := range names {
-		s.e.Apply(plugin.Update{Fact: n, Value: values[n]}, s.now)
+	for _, u := range updates {
+		s.e.Apply(u, s.now)
 	}
 	s.e.Evaluate(s.now)
 	return nil

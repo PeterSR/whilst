@@ -10,6 +10,7 @@ Configs are [TOML](https://toml.io). Every key is checked: an unknown key anywhe
 include = ["preset:power", "more.toml"]  # optional
 tick    = "30s"                          # optional, main file only
 settle  = "3s"                           # optional, main file only
+export  = ["ac", "rule:quiet"]            # optional, any file
 
 [fact.NAME]
 # ...
@@ -21,6 +22,8 @@ settle  = "3s"                           # optional, main file only
 - `include`: a string or a list of strings. A path is read relative to the including file, and a leading `~` is the home directory. `preset:NAME` reads `NAME.toml` from the presets the application registered. Included files can include others (up to 8 levels deep), but no file may be included twice, and they may not set `tick` or `settle`.
 - `tick`: how often expressions that use the clock in a way the engine cannot schedule exactly (see [Time](#time)) are re-evaluated. Default `"30s"`.
 - `settle`: how long the engine waits at start for every fact source to report before the first evaluation. Default `"3s"`.
+- `export` lists the entries to share with other engines. See [Exports](#exports).
+- `[import.NAME]` declares facts to read from another engine. See [Import facts](#import-facts).
 
 An application may add top-level tables of its own (such as `[resource.NAME]`), which its own documentation describes. They follow the same merge rules as facts: any file, included ones and presets too, may contribute, and a name given twice is an error.
 
@@ -28,7 +31,7 @@ Durations are Go duration strings and always need a unit: `"500ms"`, `"30s"`, `"
 
 ## Facts
 
-A fact is a named value that the engine keeps current, together with the time it last changed. Each `[fact.NAME]` table names exactly one source: a kind the application registered, or one of the three built-in kinds below.
+A fact is a named value that the engine keeps current, together with the time it last changed. Each `[fact.NAME]` table names exactly one built-in kind or one kind the application registered.
 
 Fact names are identifiers (letters, digits and `_`, not starting with a digit) and cannot be a [reserved name](#reserved-names).
 
@@ -37,12 +40,35 @@ Keys every fact accepts:
 | Key | Meaning |
 |---|---|
 | `type` | `bool`, `int`, `uint`, `double`, `string`, `list`, `map` or `dyn` (the default: any value). Values are converted where that is lossless or obvious (`"1"`, `"yes"` or `1` to `true`; `"42"` to `42`), and expressions are type-checked against it. A value that cannot be converted is an error on that fact. |
-| `initial` | The value before the first reading. For a fact whose source reads on its own soon after start (an `expr` fact, or a registered kind marked rereadable), it is only a guess: rules that read the fact wait for a real reading before acting. For other facts (a `state` fact, or a source that may never report, such as a signal) it is taken as the real value. |
+| `initial` | The value before the first reading. For `expr`, `import` and registered rereadable facts it is a guess. Rules that read the fact wait for a real reading before acting. Other facts use it as the real value. |
 | `debounce` | A duration: a new value must hold this long before it counts, so shorter blips are ignored. |
-| `transform` | Only for registered kinds. A CEL expression applied to the raw value, which it sees as `value`, such as `"!value"` or `"value / 1000"`. The result is then converted to `type`. |
-| `event` | Only for registered kinds whose source reports occurrences rather than being read (not rereadable, such as a signal). `true` makes every arrival count as an occurrence, also one with the same value as before: see [Event facts](#event-facts). Cannot be combined with `debounce`. |
+| `transform` | For imports and registered kinds. A CEL expression applied to the raw value, which it sees as `value`, such as `"!value"` or `"value / 1000"`. The result is then checked against `type`. |
+| `event` | For imports and registered kinds whose source reports occurrences, such as a signal. `true` makes every arrival count as an occurrence, including repeats. See [Event facts](#event-facts). Cannot be combined with `debounce`. |
 
 A registered kind may accept more keys of its own.
+
+### Import facts
+
+```toml
+[fact.ac]
+import = "whilst"  # reads ac from the exporter called whilst
+type = "bool"
+
+[fact.low_power]
+import = { from = "whilst", fact = "on_battery" }
+type = "bool"
+
+[import.whilst]
+facts = { lid_closed = "bool", charge = "double" }
+```
+
+An `import` fact reads one entry shared by another engine. The string form uses the local fact name at the exporter. The table form names both the exporter and its entry, which can also be a `rule:NAME` export. Two local facts can read the same entry. `[import.NAME]` declares several same-name facts at once, with their types. A local fact name can be declared only once across all files and import tables.
+
+An import accepts `type` (default `dyn`), `transform`, `initial` and `event`. The received value, after any transform, must have the declared kind. A mismatch clears the value and status names the exporter, the remote fact and the expected and actual kinds. Imports accept every pushed occurrence when `event = true`. They cannot use `debounce`.
+
+An import keeps the exporter's reported change time and guess state. With no change time supplied, a new value uses the arrival time under the engine's usual change tracking. `since()` treats a change time ahead of the local clock as zero elapsed time. A remembered import starts as a guess after a restart. Reloading an unchanged import keeps its current reading.
+
+When the exporter disappears, its source reports that the fact is gone. The import loses its value and change time, and status shows the reason. Rules read it as they would before the first reading. A normal read error leaves the previous value in place. If an import has supplied neither a value nor a reason by the end of `settle`, it goes away with the reason `<from> has not reported`. New or unreported imports get the same deadline after a reload, while the engine continues evaluating rules.
 
 ### expr facts
 
@@ -104,9 +130,19 @@ State machines are computed in the same order as `expr` facts: an `expr` fact ma
 
 Most facts are values: an update with the same value as before changes nothing. A fact with `event = true` is a stream of occurrences instead, for sources such as a button press or a signal that says "something happened". Every arrival counts, even with the same value:
 
-- `since('button')` restarts at each occurrence.
+- `since('button')` counts from the last occurrence, using the exporter's time for an imported event.
 - The fact's value is the value of the last occurrence. Reading it in a condition is rarely what you want, since it stays that way; compiling the config warns about it outside `on` rules.
 - A rule with `on` runs its actions once per occurrence (see [Rules](#rules)).
+
+## Exports
+
+```toml
+export = ["ac", "rule:quiet"]
+```
+
+All files can contribute to this list. Repeated entries are included once. A name refers to a fact, or to a rule when prefixed with `rule:`. Unknown names and temporary rule names starting with `ensure:` are errors. A rule export is a boolean with the rule's last match change time. A rule counts as matched while it holds or lingers. A rule with `on` always exports false.
+
+An export cannot depend on an import. The compiler traces expression and state machine inputs, rule conditions and event triggers, and every rule `enter` or `exit` or transition `do` that sets a state fact. If it finds a path to an import, the error shows the chain. For example, exporting `mode` fails if a rule reads an import and sets `mode`.
 
 ## Rules
 
