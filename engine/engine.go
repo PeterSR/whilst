@@ -51,6 +51,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PeterSR/whilst/config"
@@ -406,24 +407,26 @@ func (e *Engine) Do(fn func()) bool {
 var ErrStopped = errors.New("engine stopped")
 
 // DoContext is Do with a context. It returns nil once fn has run, ctx.Err()
-// if ctx ends first, and ErrStopped if Run returned without running fn.
-//
-// A ctx error means only that DoContext stopped waiting: fn may still run
-// later, or may be running now, or may have run (when ctx ended during or
-// right after it, DoContext still returns nil if fn had finished). A caller
-// that needs certainty must check state. When ctx ends while fn is still
-// queued, fn is skipped when its turn comes, so a stuck engine does not
-// collect work and nothing is left blocked. If fn is already running when
-// ctx ends, it completes.
+// if ctx ends before fn starts, and ErrStopped if Run returned without
+// running fn. An error means fn has not run and never will: a request
+// abandoned while queued is skipped when the engine reaches it, so a stuck
+// engine does not collect work and nothing is left blocked. Once fn has
+// started on the engine goroutine, DoContext waits for it to finish, so
+// fn should be short.
 func (e *Engine) DoContext(ctx context.Context, fn func()) error {
+	const (
+		queued int32 = iota
+		started
+		abandoned
+	)
+	var state atomic.Int32
 	done := make(chan struct{})
-	ran := false // written before done is closed, read after
 	run := func() {
-		defer close(done)
-		if ctx.Err() == nil {
-			fn()
-			ran = true
+		if !state.CompareAndSwap(queued, started) {
+			return // abandoned by the caller
 		}
+		defer close(done)
+		fn()
 	}
 	select {
 	case e.ch <- run:
@@ -432,24 +435,22 @@ func (e *Engine) DoContext(ctx context.Context, fn func()) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	// finished reports the outcome if fn is already over, without waiting.
-	finished := func(err error) error {
-		select {
-		case <-done:
-			if ran {
-				return nil
-			}
-		default:
+	// giveUp abandons the request unless fn has started, in which case it
+	// waits for fn to finish.
+	giveUp := func(err error) error {
+		if state.CompareAndSwap(queued, abandoned) {
+			return err
 		}
-		return err
+		<-done
+		return nil
 	}
 	select {
 	case <-done:
-		return finished(ctx.Err()) // skipped when it did not run
+		return nil
 	case <-ctx.Done():
-		return finished(ctx.Err())
+		return giveUp(ctx.Err())
 	case <-e.stopped:
-		return finished(ErrStopped)
+		return giveUp(ErrStopped)
 	}
 }
 

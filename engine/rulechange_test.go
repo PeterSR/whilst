@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -222,4 +223,30 @@ func TestDoContextReturnsNilWhenFnCancels(t *testing.T) {
 		}
 	}
 	stop()
+}
+
+func TestDoContextAbandonedNeverRuns(t *testing.T) {
+	h := newHarness(t, "[fact.ac]\ntype = \"bool\"\ncommand = \"true\"\n", "")
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- h.e.Run(runCtx) }()
+	defer func() { cancel(); <-done }()
+	block, blocked := make(chan struct{}), make(chan struct{})
+	go h.e.Do(func() { close(blocked); <-block })
+	<-blocked
+	var ran atomic.Int32
+	for range 20 {
+		c, stop := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		if err := h.e.DoContext(c, func() { ran.Add(1) }); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want DeadlineExceeded", err)
+		}
+		stop()
+	}
+	close(block)
+	if err := h.e.DoContext(context.Background(), func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if n := ran.Load(); n != 0 {
+		t.Fatalf("%d abandoned calls ran", n)
+	}
 }

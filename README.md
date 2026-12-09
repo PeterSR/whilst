@@ -141,7 +141,8 @@ if !e.Do(func() { st = e.Snapshot() }) {
 }
 
 // The same with a deadline: a stuck engine gives ctx.Err() and leaves
-// nothing blocked behind. DoContext is Do the same way.
+// nothing blocked behind. DoContext is Do the same way: an error means fn
+// never runs; once fn has started, it waits for fn to finish.
 st, ctxErr := e.StatusContext(ctx)
 
 // Add a temporary rule and wait until its outputs are applied.
