@@ -114,6 +114,7 @@ The config's `export` list names facts and rule match states to publish. Applica
 | `(*engine.Engine).Exports() []engine.Exported` | A snapshot with name, presence, value, change time, guess flag, declared type and event flag for each configured export. Call through `Do` from outside the engine goroutine. A rule export is a guess while the rule waits for a first reading and before its first evaluation. Entries describe the exporter's state: a transport applies them with `share.Update`. |
 | `engine.Deps.OnExport func([]engine.Exported)` | The first evaluated snapshot, then just the entries whose value, availability, change time, guess flag, type or event flag changed. A removal is sent with `Has: false`. A transport applies the entries with `share.Update`, which for an event fact records the value and change time without counting an occurrence. |
 | `engine.Deps.OnOccurrence func(engine.Exported)` | Every occurrence of an exported event fact as it arrives, including repeats and occurrences grouped into one rule evaluation. Use this callback to forward live occurrences. A transport applies each one with `share.Occurrence`, which counts it on the importer. |
+| `engine.Deps.OnRule func(engine.RuleChange)` | Every change of a rule's matched state (true while it holds or lingers, as in the status), including rules added with `Ensure`, and one call with `Fired` set per run of an `on` rule. A rule removed by a reload while it matched reports false; a reload that keeps its state, and restoring state, report nothing. `At` is the engine's time of the change and `Cause` the text status shows. Calls come in the order the engine applies the changes, after the state is updated. Like `OnExport` it runs on the engine goroutine and must not block or call `Do`. |
 
 Both callbacks run on the engine goroutine. They must return promptly and must not call `Do`. Queue any transport I/O for another goroutine.
 
@@ -138,6 +139,10 @@ var st engine.Status
 if !e.Do(func() { st = e.Snapshot() }) {
 	return errors.New("stopping")
 }
+
+// The same with a deadline: a stuck engine gives ctx.Err() and leaves
+// nothing blocked behind. DoContext is Do the same way.
+st, ctxErr := e.StatusContext(ctx)
 
 // Add a temporary rule and wait until its outputs are applied.
 var id string

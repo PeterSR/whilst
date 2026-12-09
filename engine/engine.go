@@ -9,7 +9,7 @@
 // to it through Do, which runs a function on the engine goroutine and waits
 // for it.
 //
-// These methods may be called from any goroutine: Do, Wake, Resumed and
+// These methods may be called from any goroutine: Do, DoContext, StatusContext, Wake, Resumed and
 // Batch (and the function Batch returns).
 //
 // These must run on the engine goroutine, so from any other goroutine wrap
@@ -36,7 +36,7 @@
 //   - Runner.Run: on the engine goroutine.
 //   - Lifetimes.Watch and Alive: on the engine goroutine (from Ensure); the
 //     gone callback may be called from any goroutine.
-//   - Deps.NewSource, OnExport and OnOccurrence: on the engine goroutine.
+//   - Deps.NewSource, OnExport, OnOccurrence and OnRule: on the engine goroutine.
 package engine
 
 import (
@@ -74,6 +74,16 @@ type Deps struct {
 	// Removed exports are reported with Has false. It runs on the engine
 	// goroutine after evaluation and must not block or call Do.
 	OnExport func([]Exported)
+	// OnRule receives every change of a rule's matched state (true while
+	// the rule holds or lingers, as in RuleStatus.Matched), including rules
+	// added with Ensure, and one call per run of a rule with on (Fired set,
+	// Matched false). A rule removed by Reload while it matched is reported
+	// as no longer matching. A reload that keeps a rule's state, and
+	// restoring state, report nothing. Calls come in the order the engine
+	// applies the changes, after the state is updated, and At is the
+	// engine's time. It runs on the engine goroutine and must not block or
+	// call Do.
+	OnRule func(RuleChange)
 	// OnOccurrence receives each occurrence of an exported event fact.
 	// It runs on the engine goroutine as the update is applied and must
 	// not block or call Do.
@@ -389,6 +399,68 @@ func (e *Engine) Do(fn func()) bool {
 			return false
 		}
 	}
+}
+
+// ErrStopped is returned by DoContext and StatusContext once Run has returned.
+var ErrStopped = errors.New("engine stopped")
+
+// DoContext is Do with a context. It returns nil once fn has run, ctx.Err()
+// if ctx ends first, and ErrStopped if Run returned without running fn.
+// When ctx ends while fn is still queued, fn is skipped when its turn comes,
+// so a stuck engine does not collect work: nothing is left blocked, and the
+// queued entry is dropped as soon as the engine reaches it. If fn is
+// already running when ctx ends, it completes; DoContext just stops waiting.
+func (e *Engine) DoContext(ctx context.Context, fn func()) error {
+	done := make(chan struct{})
+	ran := false // written before done is closed, read after
+	run := func() {
+		defer close(done)
+		if ctx.Err() == nil {
+			fn()
+			ran = true
+		}
+	}
+	select {
+	case e.ch <- run:
+	case <-e.stopped:
+		return ErrStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-done:
+		if !ran {
+			return ctx.Err() // skipped: the context ended while it was queued
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-e.stopped:
+		select {
+		case <-done:
+			if !ran {
+				return ctx.Err()
+			}
+			return nil
+		default:
+			return ErrStopped
+		}
+	}
+}
+
+// StatusContext returns Snapshot, taken on the engine goroutine, or
+// ctx.Err() if the engine does not answer before ctx ends (or ErrStopped
+// once Run has returned). It is safe to call from any goroutine. A stuck
+// engine leaves nothing behind that blocks: no goroutine waits for it, the
+// reply channel is buffered, and the queued request does nothing when the
+// engine gets to it.
+func (e *Engine) StatusContext(ctx context.Context) (Status, error) {
+	reply := make(chan Status, 1)
+	err := e.DoContext(ctx, func() { reply <- e.Snapshot() })
+	if err != nil {
+		return Status{}, err
+	}
+	return <-reply, nil
 }
 
 // Run starts the sources and runs the loop until ctx is cancelled. The
@@ -1014,7 +1086,7 @@ func (e *Engine) Evaluate(t time.Time) {
 	fired := false
 	for pass := 0; ; pass++ {
 		changed := e.computeDerived(t)
-		var exits, enters []*rule
+		var exits, enters, flips []*rule
 		vars := e.vars()
 		ctx := e.ctx(t)
 		for _, r := range e.allRules() {
@@ -1090,6 +1162,10 @@ func (e *Engine) Evaluate(t time.Time) {
 				slog.Info("rule no longer matches", "rule", r.Def.Name, "cause", causeText(cause))
 				exits = append(exits, r)
 			}
+			flips = append(flips, r)
+		}
+		for _, r := range flips {
+			e.ruleChanged(r, r.Matched, false, t)
 		}
 		for _, r := range exits {
 			changed = e.runActions(r.Def.Name, "exit", r.Def.Exit, r.Cause, "rule "+r.Def.Name, t) || changed
@@ -1164,6 +1240,7 @@ func (e *Engine) fireOn(vars map[string]any, ctx *expr.Context, t time.Time) boo
 		r.Fired = t
 		r.Cause = e.causesFor(r, t)
 		slog.Info("rule fires", "rule", r.Def.Name, "on", r.Def.On, "occurrences", f.occurred, "cause", causeText(r.Cause))
+		e.ruleChanged(r, false, true, t)
 		changed = e.runActions(r.Def.Name, "enter", r.Def.Enter, r.Cause, "rule "+r.Def.Name, t) || changed
 	}
 	return changed

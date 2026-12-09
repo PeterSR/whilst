@@ -346,6 +346,8 @@ func (e *Engine) Reload(comp *Compiled) {
 		if r.Matched && !kept[r.Def.Name] {
 			slog.Info("rule removed by reload while it matched; running its exit actions", "rule", r.Def.Name)
 			r.Cause = []plugin.Cause{{Reason: "removed from the config by a reload"}}
+			r.Matched, r.Since = false, t
+			e.ruleChanged(r, false, false, t)
 			e.runActions(r.Def.Name, "exit", r.Def.Exit, r.Cause, "rule "+r.Def.Name, t)
 		}
 	}
