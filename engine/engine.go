@@ -9,8 +9,8 @@
 // to it through Do, which runs a function on the engine goroutine and waits
 // for it.
 //
-// These methods may be called from any goroutine: Do, DoContext, StatusContext, Wake, Resumed and
-// Batch (and the function Batch returns).
+// These methods may be called from any goroutine: Do, DoContext,
+// StatusContext, Wake, Resumed and Batch (and the function Batch returns).
 //
 // These must run on the engine goroutine, so from any other goroutine wrap
 // them in Do: Ensure, EnsureNow, Release, Snapshot, Exports, Reload,
@@ -81,8 +81,9 @@ type Deps struct {
 	// as no longer matching. A reload that keeps a rule's state, and
 	// restoring state, report nothing. Calls come in the order the engine
 	// applies the changes, after the state is updated, and At is the
-	// engine's time. It runs on the engine goroutine and must not block or
-	// call Do.
+	// engine's time. One evaluation can report a rule true and then false at
+	// the same At, when a later pass after set actions flips it back. It
+	// runs on the engine goroutine and must not block or call Do.
 	OnRule func(RuleChange)
 	// OnOccurrence receives each occurrence of an exported event fact.
 	// It runs on the engine goroutine as the update is applied and must
@@ -406,10 +407,14 @@ var ErrStopped = errors.New("engine stopped")
 
 // DoContext is Do with a context. It returns nil once fn has run, ctx.Err()
 // if ctx ends first, and ErrStopped if Run returned without running fn.
-// When ctx ends while fn is still queued, fn is skipped when its turn comes,
-// so a stuck engine does not collect work: nothing is left blocked, and the
-// queued entry is dropped as soon as the engine reaches it. If fn is
-// already running when ctx ends, it completes; DoContext just stops waiting.
+//
+// A ctx error means only that DoContext stopped waiting: fn may still run
+// later, or may be running now, or may have run (when ctx ended during or
+// right after it, DoContext still returns nil if fn had finished). A caller
+// that needs certainty must check state. When ctx ends while fn is still
+// queued, fn is skipped when its turn comes, so a stuck engine does not
+// collect work and nothing is left blocked. If fn is already running when
+// ctx ends, it completes.
 func (e *Engine) DoContext(ctx context.Context, fn func()) error {
 	done := make(chan struct{})
 	ran := false // written before done is closed, read after
@@ -427,24 +432,24 @@ func (e *Engine) DoContext(ctx context.Context, fn func()) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	select {
-	case <-done:
-		if !ran {
-			return ctx.Err() // skipped: the context ended while it was queued
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-e.stopped:
+	// finished reports the outcome if fn is already over, without waiting.
+	finished := func(err error) error {
 		select {
 		case <-done:
-			if !ran {
-				return ctx.Err()
+			if ran {
+				return nil
 			}
-			return nil
 		default:
-			return ErrStopped
 		}
+		return err
+	}
+	select {
+	case <-done:
+		return finished(ctx.Err()) // skipped when it did not run
+	case <-ctx.Done():
+		return finished(ctx.Err())
+	case <-e.stopped:
+		return finished(ErrStopped)
 	}
 }
 

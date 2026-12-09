@@ -203,3 +203,23 @@ func TestStatusContextStuckEngine(t *testing.T) {
 		t.Fatalf("after stop: %v", err)
 	}
 }
+
+// A context that ends while fn runs does not turn a completed call into an
+// error.
+func TestDoContextReturnsNilWhenFnCancels(t *testing.T) {
+	h := newHarness(t, "[fact.ac]\ntype = \"bool\"\ncommand = \"true\"\n", "")
+	ctx, stop := context.WithCancel(context.Background())
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- h.e.Run(runCtx) }()
+	defer func() { cancel(); <-done }()
+	for range 50 {
+		c, cancelCall := context.WithCancel(ctx)
+		ran := false
+		err := h.e.DoContext(c, func() { ran = true; cancelCall() })
+		if err != nil || !ran {
+			t.Fatalf("err = %v, ran = %v", err, ran)
+		}
+	}
+	stop()
+}
