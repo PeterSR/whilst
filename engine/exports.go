@@ -2,9 +2,9 @@ package engine
 
 import (
 	"cmp"
-	"reflect"
 
 	"github.com/PeterSR/whilst/share"
+	"github.com/PeterSR/whilst/value"
 )
 
 // Exported describes a shared fact or rule. The alias lets applications
@@ -50,7 +50,7 @@ func (e *Engine) publishExports() {
 	var changed []Exported
 	for _, entry := range current {
 		old, ok := previous[entry.Name]
-		if !ok || old.Has != entry.Has || !reflect.DeepEqual(old.Value, entry.Value) ||
+		if !ok || old.Has != entry.Has || !value.Equal(old.Value, entry.Value) ||
 			!old.Changed.Equal(entry.Changed) || old.Provisional != entry.Provisional ||
 			old.Type != entry.Type || old.Event != entry.Event {
 			update := entry

@@ -678,3 +678,31 @@ expr = 'x && z'
 		t.Fatalf("after confirmation: %+v", f)
 	}
 }
+
+// A restored whole number comes back as an int and the reading is a double;
+// that is the same value, so it is not a change to publish.
+func TestExportCompareNumbersAcrossKinds(t *testing.T) {
+	comp := compileSharing(t, "export = ['x']\n[fact.x]\ncommand = 'read'\n")
+	path := filepath.Join(t.TempDir(), "s.json")
+	e := engine.New(comp, engine.Deps{StatePath: path, BootID: "b"})
+	at := time.Date(2026, 12, 8, 20, 0, 0, 0, time.UTC)
+	e.Apply(plugin.Update{Fact: "x", Value: float64(80), Changed: at}, at)
+	e.Evaluate(at)
+	var calls [][]engine.Exported
+	e = engine.New(comp, engine.Deps{StatePath: path, BootID: "b", OnExport: func(es []engine.Exported) {
+		calls = append(calls, es)
+	}})
+	if err := e.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	e.Evaluate(at)
+	if got := e.Exports()[0].Value; got != int64(80) {
+		t.Fatalf("restored value = %#v, want int 80", got)
+	}
+	calls = nil
+	e.Apply(plugin.Update{Fact: "x", Value: float64(80), Changed: at}, at.Add(time.Second))
+	e.Evaluate(at.Add(time.Second))
+	for _, c := range calls {
+		t.Errorf("OnExport called for the same number: %+v", c)
+	}
+}
