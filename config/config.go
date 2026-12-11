@@ -84,6 +84,8 @@ type Fact struct {
 	// Event is set for a fact whose every arrival is an occurrence (see
 	// CONFIG.md), even when its value does not change.
 	Event bool
+	// Metadata holds the fact's doc, annotations and labels.
+	Metadata
 
 	rereadable bool
 }
@@ -120,6 +122,8 @@ type Transition struct {
 	After time.Duration
 	// Do are actions run once each time the transition is taken.
 	Do []Action
+	// Metadata holds the transition's doc, annotations and labels.
+	Metadata
 }
 
 // Rule is one [[rule]] table.
@@ -144,15 +148,17 @@ type Rule struct {
 	Linger time.Duration
 	// Outputs holds the remaining keys, validated by the engine.
 	Outputs map[string]any
+	// Metadata holds the rule's doc, annotations and labels.
+	Metadata
 }
 
 // Reserved rule keys; every other key in a rule is an output.
-var ruleKeys = map[string]bool{"name": true, "while": true, "on": true, "hold": true, "priority": true, "linger": true, "enter": true, "exit": true}
+var ruleKeys = map[string]bool{"name": true, "while": true, "on": true, "hold": true, "priority": true, "linger": true, "enter": true, "exit": true, KeyDoc: true, KeyAnnotations: true, KeyLabels: true}
 
 // RuleKeys lists the keys rules use themselves, in the order messages show
 // them.
 func RuleKeys() []string {
-	return []string{"name", "while", "on", "hold", "priority", "linger", "enter", "exit"}
+	return []string{"name", "while", "on", "hold", "priority", "linger", "enter", "exit", KeyDoc, KeyAnnotations, KeyLabels}
 }
 
 // IsRuleKey reports whether key is one that rules use themselves (see
@@ -356,7 +362,7 @@ func (l *loader) doc(raw map[string]any, origin, dir string, top bool, depth int
 }
 
 // genericFactKeys are accepted by facts of every registered kind.
-var genericFactKeys = []string{"type", "initial", "transform", "debounce", "event"}
+var genericFactKeys = []string{"type", "initial", "transform", "debounce", "event", KeyDoc, KeyAnnotations, KeyLabels}
 
 func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 	if err := ident.Valid(name); err != nil {
@@ -380,6 +386,9 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 	}
 	kind := l.reg.factKind(f.Kind)
 	allowed := map[string]bool{f.Kind: true, "type": true, "initial": true, "debounce": true}
+	for _, k := range metadataKeys {
+		allowed[k] = true
+	}
 	switch {
 	case kind != nil:
 		allowed["transform"] = true
@@ -405,6 +414,9 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 	}
 
 	var err error
+	if f.Metadata, err = parseMetadata(t); err != nil {
+		return nil, err
+	}
 	if v, ok := t["type"]; ok {
 		s, ok := v.(string)
 		if !ok || !contains(value.Kinds(), s) {
@@ -566,10 +578,14 @@ func (l *loader) parseTransition(m map[string]any, states map[string]bool) (*Tra
 	tr := &Transition{}
 	for _, k := range sortedKeys(m) {
 		switch k {
-		case "from", "to", "when", "after", "do":
+		case "from", "to", "when", "after", "do", KeyDoc, KeyAnnotations, KeyLabels:
 		default:
-			return nil, fmt.Errorf("unknown key %q (expected from, to, when, after or do)", k)
+			return nil, fmt.Errorf("unknown key %q (expected from, to, when, after, do, doc, annotations or labels)", k)
 		}
+	}
+	var err error
+	if tr.Metadata, err = parseMetadata(m); err != nil {
+		return nil, err
 	}
 	from, err := stringList(m["from"])
 	if err != nil || len(from) == 0 {
@@ -677,6 +693,9 @@ func (l *loader) parseRule(t map[string]any) (*Rule, error) {
 		r.Linger = d
 	}
 	var err error
+	if r.Metadata, err = parseMetadata(t); err != nil {
+		return nil, err
+	}
 	if v, ok := t["enter"]; ok {
 		if r.Enter, err = parseActions(v, l.reg); err != nil {
 			return nil, fmt.Errorf("enter: %w", err)
@@ -718,15 +737,17 @@ func (c *Config) validate(reg *Registry) error {
 		}
 	}
 	names := map[string]bool{}
+	origins := map[string]string{}
 	for _, r := range c.Rules {
 		if strings.HasPrefix(r.Name, "ensure:") {
-			return fmt.Errorf("rule %s: names starting with ensure: are reserved for %s", r.Name, reg.tempRules())
+			return fmt.Errorf("%s: rule %s: names starting with ensure: are reserved for %s", r.Origin, r.Name, reg.tempRules())
 		}
 		if r.Name != "" {
 			if names[r.Name] {
-				return fmt.Errorf("two rules are named %q; rule names must be unique", r.Name)
+				return fmt.Errorf("two rules are named %q, in %s and in %s; rule names must be unique", r.Name, origins[r.Name], r.Origin)
 			}
 			names[r.Name] = true
+			origins[r.Name] = r.Origin
 		}
 	}
 	for _, r := range c.Rules {

@@ -137,11 +137,9 @@ func TestCheckAddsFacts(t *testing.T) {
 	reg := tableRegistry()
 	reg.AddCheck(func(c *config.Config) error {
 		for _, e := range c.Table("resource") {
-			f, err := c.AddFact(e.Name+"_in_use", map[string]any{"command": "pushed:" + e.Name, "type": "int"})
-			if err != nil {
+			if _, err := c.AddFact("(test app)", e.Name+"_in_use", map[string]any{"command": "pushed:" + e.Name, "type": "int"}); err != nil {
 				return err
 			}
-			f.Origin = "(test app)"
 		}
 		return nil
 	})
@@ -158,7 +156,7 @@ func TestCheckAddsFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = config.Parse(src+"[fact.pg_in_use]\nexpr = \"1\"\n", reg)
-	if err == nil || err.Error() != "fact pg_in_use is already declared in (inline)" {
+	if err == nil || err.Error() != "(test app): fact pg_in_use is already declared in (inline)" {
 		t.Errorf("clash: %v", err)
 	}
 	_, err = config.Parse("[resource.pg]\ncapacity = 1\n[resource.x-y]\ncapacity = 1\n", reg)

@@ -60,11 +60,9 @@ func (l *loader) imports(raw any, origin string) error {
 			return fmt.Errorf("%s: facts must be a table of fact = type", label)
 		}
 		for _, name := range sortedKeys(facts) {
-			f, err := l.cfg.AddFact(name, map[string]any{SrcImport: from, "type": facts[name]})
-			if err != nil {
+			if _, err := l.cfg.addFact(origin, name, map[string]any{SrcImport: from, "type": facts[name]}); err != nil {
 				return fmt.Errorf("%s: %w", label, err)
 			}
-			f.Origin = origin
 		}
 	}
 	return nil

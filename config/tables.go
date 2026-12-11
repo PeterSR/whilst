@@ -1,6 +1,10 @@
 package config
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/PeterSR/whilst/value"
+)
 
 // TableShape says how an application table is written in a config.
 type TableShape int
@@ -119,13 +123,28 @@ func (c *Config) TableValue(table, name string) (any, bool) {
 // it pushes into the engine, so that rules can read it. t is the fact's
 // table as it would be written in a config (for example
 // {"sluice": "caterflow.waiting", "type": "int"} for a kind the application
-// registered as "sluice"), and is checked the same way. The fact's Origin is
-// "(application)"; set it on the returned fact to name the application.
+// registered as "sluice"), and is checked the same way; Go values such as
+// int or []string are accepted for their config equivalents. origin names
+// where the fact comes from, for messages and status, such as
+// "(sluice)" or "lifecycle.yaml: gate fast"; "" means "(application)".
 //
 // Call it from a check (see Registry.AddCheck), so that every load gets the
 // fact and rules can be validated against it. It fails when a fact of that
 // name is already declared, by a config file or by the application.
-func (c *Config) AddFact(name string, t map[string]any) (*Fact, error) {
+func (c *Config) AddFact(origin, name string, t map[string]any) (*Fact, error) {
+	if origin == "" {
+		origin = appOrigin
+	}
+	f, err := c.addFact(origin, name, normalTable(t))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", origin, err)
+	}
+	return f, nil
+}
+
+// addFact is AddFact without the origin in its errors, for callers that
+// add it themselves.
+func (c *Config) addFact(origin, name string, t map[string]any) (*Fact, error) {
 	if prev, dup := c.Facts[name]; dup {
 		return nil, fmt.Errorf("fact %s is already declared in %s", name, prev.Origin)
 	}
@@ -134,10 +153,55 @@ func (c *Config) AddFact(name string, t map[string]any) (*Fact, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fact %s: %w", name, err)
 	}
-	f.Origin = "(application)"
+	f.Origin = origin
 	c.Facts[name] = f
 	c.FactOrder = append(c.FactOrder, name)
 	return f, nil
+}
+
+// AddRule adds a rule the application makes itself, such as one per entry
+// of an application table. t is the rule's table as it would be written in
+// a [[rule]], and is parsed the same way, with Go values accepted as for
+// AddFact. origin names where the rule comes from, as for AddFact. The rule
+// goes after every rule read from files, so with equal priorities it comes
+// last.
+//
+// Call it from a check (see Registry.AddCheck). Checks run before the rest
+// of validation, so a generated rule is checked like one from a file: its
+// name must be unique and must not start with ensure:, an unnamed rule is
+// named after its content, and its conditions and outputs are checked when
+// the engine compiles the config.
+func (c *Config) AddRule(origin string, t map[string]any) (*Rule, error) {
+	if origin == "" {
+		origin = appOrigin
+	}
+	t = normalTable(t)
+	l := &loader{cfg: c, reg: c.reg}
+	r, err := l.parseRule(t)
+	if err != nil {
+		label := "rule"
+		if n, ok := t["name"].(string); ok && n != "" {
+			label = "rule " + n
+		}
+		return nil, fmt.Errorf("%s: %s: %w", origin, label, err)
+	}
+	r.Origin = origin
+	c.Rules = append(c.Rules, r)
+	return r, nil
+}
+
+// appOrigin is the origin of facts and rules the application adds without
+// naming one.
+const appOrigin = "(application)"
+
+// normalTable gives t the shapes the TOML decoder produces, so that
+// application tables parse like file tables.
+func normalTable(t map[string]any) map[string]any {
+	out, _ := value.Normalize(t).(map[string]any)
+	if out == nil {
+		out = map[string]any{}
+	}
+	return out
 }
 
 // appTable parses an application table's value v from origin.

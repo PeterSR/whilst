@@ -27,6 +27,8 @@ export  = ["ac", "rule:quiet"]            # optional, any file
 
 An application may add top-level tables of its own (such as `[resource.NAME]`), which its own documentation describes. They follow the same merge rules as facts: any file, included ones and presets too, may contribute, and a name given twice is an error.
 
+An application may also add facts and rules of its own while the config loads, for example one rule per entry of its own table. These are checked exactly like facts and rules from a file. Status and error messages name the application or its own file as their origin, such as `lifecycle.yaml: move merge: rule may:merge: while: ...`. A rule the application adds comes after every rule from files, so with equal priorities it is evaluated last, and its name must not clash with a rule from a file.
+
 Durations are Go duration strings and always need a unit: `"500ms"`, `"30s"`, `"5m"`, `"1h30m"`.
 
 ## Facts
@@ -44,6 +46,7 @@ Keys every fact accepts:
 | `debounce` | A duration: a new value must hold this long before it counts, so shorter blips are ignored. |
 | `transform` | For imports and registered kinds. A CEL expression applied to the raw value, which it sees as `value`, such as `"!value"` or `"value / 1000"`. The result is then checked against `type`: for imports only lossless number conversions are accepted (as in the `type` row), while registered kinds convert as usual. |
 | `event` | For imports and registered kinds whose source reports occurrences, such as a signal. `true` makes every arrival count as an occurrence, including repeats. See [Event facts](#event-facts). Cannot be combined with `debounce`. |
+| `doc`, `annotations`, `labels` | Text that is never evaluated. See [Metadata](#metadata). |
 
 A registered kind may accept more keys of its own.
 
@@ -119,6 +122,7 @@ A `state_machine` fact holds one of its states, as a string, and only its transi
 | `when` | A CEL condition. |
 | `after` | A duration: the machine must have been in its current state at least this long. |
 | `do` | Actions to run once each time the transition is taken: one action table or a list, as for rule `enter`. |
+| `doc`, `annotations`, `labels` | Text that is never evaluated. See [Metadata](#metadata). |
 
 A transition needs `when`, `after` or both. In each evaluation, the first transition in file order that leaves the current state and whose `when` and `after` hold is taken; then the transitions are checked again from the new state, so a chain of transitions whose conditions already hold happens at once (each one runs its own `do`). A machine takes at most as many transitions in one evaluation as it has states; one that keeps moving stops there with an error in status and goes on at the next `tick`.
 
@@ -168,6 +172,7 @@ exit     = [{ set = { mode = "normal" } }] # optional
 | `linger` | A positive duration: the rule keeps matching this long after its condition (`while`, or `hold` if it has one) turns false. If the condition turns true again within that time, the rule simply carries on, with no exit or enter actions. |
 | `priority` | An integer. Rules are evaluated and listed highest first, ties in file order. Temporary rules come before every config rule. |
 | `enter`, `exit` | Actions to run once when the rule starts or stops matching: one action table, or a list of them. |
+| `doc`, `annotations`, `labels` | Text that is never evaluated. See [Metadata](#metadata). |
 
 Every other key is an output. The application registers outputs by name and parses their values; a key that is neither one of the above nor an output is an error that lists the outputs there are.
 
@@ -205,7 +210,28 @@ The other actions of a rule run in the order listed, and one rule's exit actions
 
 ### Unnamed rules
 
-A rule without a `name` is named `rule-` followed by the first 8 hex digits of a SHA-256 hash of its content: `while`, `on`, `hold`, its outputs and its `enter` and `exit` actions (not `priority` or `linger`). Two rules with the same content get `-2`, `-3` and so on after the first. Because the name follows the content rather than the position, reordering rules keeps each rule's state, but editing a rule's content makes it a new rule (the old one stops matching and runs its exit actions). Give rules with actions a name.
+A rule without a `name` is named `rule-` followed by the first 8 hex digits of a SHA-256 hash of its content: `while`, `on`, `hold`, its outputs and its `enter` and `exit` actions (not `priority`, `linger`, `doc`, `annotations` or `labels`). Two rules with the same content get `-2`, `-3` and so on after the first. Because the name follows the content rather than the position, reordering rules keeps each rule's state, but editing a rule's content makes it a new rule (the old one stops matching and runs its exit actions). Give rules with actions a name.
+
+## Metadata
+
+Facts, rules and state machine transitions accept three keys whose values whilst never evaluates:
+
+```toml
+[[rule]]
+name        = "may:merge"
+while       = "gate_fast && gate_checks_green"
+doc         = "Merge is allowed once every merge gate holds at the head commit."
+annotations = { "caterflow/move" = "merge" }
+labels      = { group = "lifecycle" }
+```
+
+| Key | Meaning |
+|---|---|
+| `doc` | Prose for people: what the fact, rule or transition is for, or what to do when it does not hold. Status shows it. Shorthand for the annotation `doc`; setting both is an error. |
+| `annotations` | A table of strings, for people and tools. Unprefixed keys (such as `doc`) are reserved for whilst; an application or user should prefix its own, like `"caterflow/move"`. |
+| `labels` | A table of strings that identify the fact, rule or transition. Whilst parses and keeps them but does not use them yet. |
+
+Status carries all three, and an application can read them from the config. Editing them never changes behaviour, and it does not rename an [unnamed rule](#unnamed-rules).
 
 ## Expressions
 
@@ -230,7 +256,7 @@ A comparison of `since('fact')` with a literal duration, such as `since('ac') < 
 
 These cannot be used as fact names: `now`, `hour`, `minute`, `weekday`, `value`, `since`, `duration`, `timestamp`, and CEL's keywords and literals: `true`, `false`, `null`, `in`, `as`, `break`, `const`, `continue`, `else`, `for`, `function`, `if`, `import`, `let`, `loop`, `package`, `namespace`, `return`, `var`, `void`, `while`.
 
-Rule keys (`name`, `while`, `on`, `hold`, `priority`, `linger`, `enter`, `exit`) cannot be output names.
+Rule keys (`name`, `while`, `on`, `hold`, `priority`, `linger`, `enter`, `exit`, `doc`, `annotations`, `labels`) cannot be output names.
 
 ## Persistence
 

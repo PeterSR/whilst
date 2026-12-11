@@ -29,6 +29,7 @@ type Status struct {
 // FactStatus describes one fact.
 type FactStatus struct {
 	Name        string    `json:"name"`
+	Origin      string    `json:"origin,omitempty"`
 	Kind        string    `json:"kind"`
 	Source      string    `json:"source,omitempty"`
 	Value       any       `json:"value"`
@@ -43,6 +44,11 @@ type FactStatus struct {
 	Event bool `json:"event,omitempty"`
 	// Transitions are a state machine's transitions.
 	Transitions []TransitionStatus `json:"transitions,omitempty"`
+	// Doc is the doc annotation; Annotations and Labels are the rest of
+	// its metadata (see config.Metadata). Evaluation reads none of them.
+	Doc         string            `json:"doc,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty"`
 }
 
 // TransitionStatus describes one transition of a state machine.
@@ -54,6 +60,11 @@ type TransitionStatus struct {
 	After string   `json:"after,omitempty"`
 	// Error says why its condition could not be evaluated last time.
 	Error string `json:"error,omitempty"`
+	// Doc is the doc annotation; Annotations and Labels are the rest of
+	// its metadata (see config.Metadata). Evaluation reads none of them.
+	Doc         string            `json:"doc,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty"`
 }
 
 // RuleStatus describes one rule.
@@ -85,6 +96,11 @@ type RuleStatus struct {
 	// Cause says why the rule last started or stopped matching (for a
 	// rule with on: why it last fired), when known.
 	Cause []plugin.Cause `json:"cause,omitempty"`
+	// Doc is the doc annotation; Annotations and Labels are the rest of
+	// its metadata (see config.Metadata). Evaluation reads none of them.
+	Doc         string            `json:"doc,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty"`
 }
 
 // OutputStatus describes one output.
@@ -112,7 +128,7 @@ func (e *Engine) Snapshot() Status {
 	for _, n := range names {
 		f := e.facts[n]
 		fs := FactStatus{
-			Name: n, Kind: f.Def.Kind, Value: f.Value, HasValue: f.Has, Provisional: f.Provisional,
+			Name: n, Origin: f.Def.Origin, Kind: f.Def.Kind, Value: f.Value, HasValue: f.Has, Provisional: f.Provisional,
 			Changed: f.Changed, Updated: f.Updated, Error: f.Err,
 		}
 		if f.src != nil {
@@ -126,11 +142,13 @@ func (e *Engine) Snapshot() Status {
 			fs.Pending, fs.PendingDue = f.pending.value, f.pending.due
 		}
 		fs.Event = f.Def.Event
+		fs.Doc, fs.Annotations, fs.Labels = f.Def.Doc(), f.Def.Annotations, f.Def.Labels
 		if f.Def.Kind == config.SrcStateMachine {
 			fs.Source = fmt.Sprintf("state machine (%d transitions)", len(f.Def.Trans))
 		}
 		for i, tr := range f.Def.Trans {
-			ts := TransitionStatus{From: tr.From, To: tr.To, When: tr.Transition.When}
+			ts := TransitionStatus{From: tr.From, To: tr.To, When: tr.Transition.When,
+				Doc: tr.Doc(), Annotations: tr.Annotations, Labels: tr.Labels}
 			if tr.After > 0 {
 				ts.After = tr.After.String()
 			}
@@ -146,6 +164,7 @@ func (e *Engine) Snapshot() Status {
 			Name: r.Def.Name, Origin: r.Def.Origin, While: r.Def.While.Source, Priority: r.Def.Priority,
 			Matched: r.Matched, Since: r.Since, Error: r.Err, Facts: r.Def.While.Facts,
 			On: r.Def.On, Fired: r.Fired, Cause: r.Cause,
+			Doc: r.Def.Doc(), Annotations: r.Def.Annotations, Labels: r.Def.Labels,
 		}
 		if r.Def.Hold != nil {
 			rs.Hold = r.Def.Hold.Source

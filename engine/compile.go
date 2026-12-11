@@ -69,6 +69,9 @@ type RuleDef struct {
 	// Inputs holds every fact the rule depends on: those its conditions
 	// read, and through expr facts and state machines, those they read.
 	Inputs map[string]bool
+	// Metadata holds the rule's doc, annotations and labels, which
+	// evaluation never reads.
+	config.Metadata
 }
 
 // Compile type-checks every expression in cfg and parses rule outputs. Each
@@ -91,7 +94,7 @@ func Compile(cfg *config.Config, outputs []plugin.Output) (*Compiled, error) {
 		d := &FactDef{Fact: f}
 		if f.Kind == config.SrcExpr {
 			if d.Prog, err = env.Compile(f.Expr, f.Type == "bool"); err != nil {
-				return nil, fmt.Errorf("fact %s: expr: %w", name, err)
+				return nil, fmt.Errorf("%sfact %s: expr: %w", at(f.Origin), name, err)
 			}
 			if d.Prog.Ticks {
 				c.Warnings = append(c.Warnings, fmt.Sprintf("fact %s depends on the clock in a way whilst cannot schedule exactly; it is re-evaluated every %s", name, cfg.Tick))
@@ -104,7 +107,7 @@ func Compile(cfg *config.Config, outputs []plugin.Output) (*Compiled, error) {
 			td := &TransDef{Transition: tr}
 			if tr.When != "" {
 				if td.When, err = env.Compile(tr.When, true); err != nil {
-					return nil, fmt.Errorf("fact %s: transition %d: when: %w", name, i+1, err)
+					return nil, fmt.Errorf("%sfact %s: transition %d: when: %w", at(f.Origin), name, i+1, err)
 				}
 				if td.When.Ticks {
 					c.Warnings = append(c.Warnings, fmt.Sprintf("fact %s: transition %d depends on the clock in a way whilst cannot schedule exactly; it is re-evaluated every %s", name, i+1, cfg.Tick))
@@ -125,7 +128,7 @@ func Compile(cfg *config.Config, outputs []plugin.Output) (*Compiled, error) {
 				}
 			}
 			if d.TransProg, err = tenv.Compile(f.Transform, false); err != nil {
-				return nil, fmt.Errorf("fact %s: transform: %w", name, err)
+				return nil, fmt.Errorf("%sfact %s: transform: %w", at(f.Origin), name, err)
 			}
 		}
 		c.Facts[name] = d
@@ -157,14 +160,15 @@ func Compile(cfg *config.Config, outputs []plugin.Output) (*Compiled, error) {
 	for _, r := range cfg.Rules {
 		d, err := compileRule(env, r.Name, r.While, r.Outputs, byName, outNames)
 		if err != nil {
-			return nil, fmt.Errorf("rule %s: %w", r.Name, err)
+			return nil, fmt.Errorf("%srule %s: %w", at(r.Origin), r.Name, err)
 		}
 		if r.Hold != "" {
 			if d.Hold, err = env.Compile(r.Hold, true); err != nil {
-				return nil, fmt.Errorf("rule %s: hold: %w", r.Name, err)
+				return nil, fmt.Errorf("%srule %s: hold: %w", at(r.Origin), r.Name, err)
 			}
 		}
 		d.Origin = r.Origin
+		d.Metadata = r.Metadata
 		d.On = r.On
 		d.Enter, d.Exit, d.Linger = r.Enter, r.Exit, r.Linger
 		d.Inputs = c.inputs(d.While, d.Hold)
@@ -313,4 +317,12 @@ func eventWarnings(c *Compiled) []string {
 		}
 	}
 	return out
+}
+
+// at prefixes a message with where its subject was declared, when known.
+func at(origin string) string {
+	if origin == "" {
+		return ""
+	}
+	return origin + ": "
 }
