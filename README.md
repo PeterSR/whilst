@@ -150,7 +150,7 @@ In tests, `(*whilsttest.Sim).Apply(...plugin.Update) error` feeds source updates
 
 Kinds never contain a user string. A track that appears reports its first state with an empty `Prev`; one that disappears (a rule or fact removed by a reload, a temporary rule dropped) reports `removed`, with Detail `removed: true`, and a `rule.match` or `rule.phase` track first reports its resting state (`unmatched`, `off`). A change of Detail alone is reported with `State` equal to `Prev`; for health tracks at most once a minute, the last one when the minute is up. Within one projection, events come by kind in the table order, then by name, then by temporary rule id; edges come before the diff, and edges from an evaluation carry its `pass` in Detail. `OnEvent` runs on the engine goroutine and must not block or call `Do`. `OnRule` is unchanged.
 
-Only `Run` projects: an application that drives `Evaluate` itself, without `Run`, gets no events from the diff and no `Levels()` baseline. Without `OnEvent`, `Run` does not project at all, and `Levels()` builds the current state on each call, with a zero `Since`. `whilsttest` reaches the projection through an internal hook, and checks after every evaluation that the levels rebuilt from the events equal `Levels()`.
+Only `Run` projects: an application that drives `Evaluate` itself, without `Run`, gets no events at all, and `Levels()` builds the current state fresh. Without `OnEvent`, `Run` does not project at all, and `Levels()` builds the current state on each call, with a zero `Since`. `whilsttest` reaches the projection through an internal hook, and checks after every evaluation that the levels rebuilt from the events equal `Levels()`.
 
 ## Talking to a running engine
 

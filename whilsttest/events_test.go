@@ -279,7 +279,22 @@ func TestReloadCarriesFactError(t *testing.T) {
 			t.Errorf("fact health moved right after the reload: %+v", e)
 		}
 	}
+	for _, name := range []string{"n", "never"} {
+		if l := level(t, sim, engine.KindFactHealth, name); l.State != "error" {
+			t.Errorf("not carried: %+v", l)
+		}
+	}
 	must(t, sim.Advance(0))
+	// A read clears the carried error, also with the same value.
+	must(t, sim.Set(map[string]any{"n": 1}))
+	if l := level(t, sim, engine.KindFactHealth, "n"); l.State != "ok" {
+		t.Errorf("stuck after a read: %+v", l)
+	}
+	for _, f := range sim.Engine().Snapshot().Facts {
+		if f.Name == "n" && f.Error != "" {
+			t.Errorf("status stuck: %+v", f)
+		}
+	}
 }
 
 const lingerHold = `

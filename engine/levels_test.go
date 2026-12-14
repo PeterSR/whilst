@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"reflect"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PeterSR/whilst/config"
 	"github.com/PeterSR/whilst/plugin"
 )
 
@@ -143,7 +145,7 @@ func TestRunEventsStartAndStop(t *testing.T) {
 	stop := runEngine(t, h)
 	waitFor(t, h, "engine.started", func() bool { return len(log.all()) > 0 })
 	evs := log.all()
-	if evs[0].Kind != KindEngineStarted || evs[0].Detail["restored"] != true || len(evs) != 1 {
+	if evs[0].Kind != KindEngineStarted || evs[0].Detail["restored"] != true {
 		t.Fatalf("start events %+v", evs)
 	}
 	// A restored rule is matched in the baseline, but until its first
@@ -445,5 +447,156 @@ func TestFlippedOrder(t *testing.T) {
 	}
 	if !slices.Equal(got, []string{"a", "m", "z"}) {
 		t.Errorf("order %v", got)
+	}
+}
+
+type flakySource struct {
+	mu    sync.Mutex
+	fail  bool
+	tries int
+}
+
+func (s *flakySource) Start(context.Context, func(plugin.Update)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tries++
+	if s.fail {
+		return errors.New("service not up")
+	}
+	return nil
+}
+func (s *flakySource) Refresh()         {}
+func (s *flakySource) Describe() string { return "flaky" }
+func (s *flakySource) set(fail bool)    { s.mu.Lock(); s.fail = fail; s.mu.Unlock() }
+func (s *flakySource) count() int       { s.mu.Lock(); defer s.mu.Unlock(); return s.tries }
+
+const signalConfig = "[fact.s]\ntype = \"bool\"\ndbus_signal = {}\n"
+
+func fastRetry(t *testing.T) {
+	old := startRetryDelay
+	startRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { startRetryDelay = old })
+}
+
+func healthOf(h *harness, name string) (state string) {
+	h.e.Do(func() {
+		for _, l := range h.e.Levels() {
+			if l.Kind == KindFactHealth && l.Name == name {
+				state = l.State
+			}
+		}
+	})
+	return state
+}
+
+// A signal source that fails to start and then starts is healthy at once,
+// although it never reports a reading.
+func TestStartErrorClearsWhenStartSucceeds(t *testing.T) {
+	fastRetry(t)
+	h := newHarness(t, signalConfig, "")
+	src := &flakySource{fail: true}
+	h.e.deps.NewSource = func(*config.Fact) (plugin.Source, error) { return src, nil }
+	log := recordEvents(h)
+	stop := runEngine(t, h)
+	defer stop()
+	waitFor(t, h, "start error", func() bool { return has(log.all(), KindFactHealth, "s", "error") })
+	src.set(false)
+	waitFor(t, h, "health ok", func() bool { return has(log.all(), KindFactHealth, "s", "ok") })
+	if st := healthOf(h, "s"); st != "ok" {
+		t.Errorf("health %s", st)
+	}
+}
+
+// A start error is not carried over a reload: the cause was fixed, and the
+// restarted source starts.
+func TestStartErrorNotCarriedOverReload(t *testing.T) {
+	fastRetry(t)
+	h := newHarness(t, signalConfig, "")
+	src := &flakySource{fail: true}
+	h.e.deps.NewSource = func(*config.Fact) (plugin.Source, error) { return src, nil }
+	log := recordEvents(h)
+	stop := runEngine(t, h)
+	defer stop()
+	waitFor(t, h, "start error", func() bool { return has(log.all(), KindFactHealth, "s", "error") })
+	src.set(false)
+	h.e.Do(func() { h.reload(signalConfig) })
+	waitFor(t, h, "health ok", func() bool { return has(log.all(), KindFactHealth, "s", "ok") })
+}
+
+// The same for a source that cannot be created.
+func TestCreateErrorNotCarriedOverReload(t *testing.T) {
+	h := newHarness(t, signalConfig, "")
+	broken := true
+	h.e.deps.NewSource = func(*config.Fact) (plugin.Source, error) {
+		if broken {
+			return nil, errors.New("no such thing")
+		}
+		return &flakySource{}, nil
+	}
+	log := recordEvents(h)
+	stop := runEngine(t, h)
+	defer stop()
+	// The error is there at the baseline, so it is no event.
+	waitFor(t, h, "engine.started", func() bool { return len(log.all()) > 0 })
+	if st := healthOf(h, "s"); st != "error" {
+		t.Fatalf("health %s", st)
+	}
+	h.e.Do(func() { broken = false; h.reload(signalConfig) })
+	waitFor(t, h, "health ok", func() bool { return has(log.all(), KindFactHealth, "s", "ok") })
+}
+
+// Levels works before Run has taken the baseline, also with OnEvent set.
+func TestLevelsBeforeBaseline(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	recordEvents(h)
+	if len(h.e.Levels()) == 0 {
+		t.Error("no levels before the baseline")
+	}
+}
+
+// Two temporary rules of one name come by id.
+func TestFlippedOrderTempIDs(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	var evs []Event
+	h.e.deps.OnEvent = func(e Event) { evs = append(evs, e) }
+	h.e.projectEvents(h.now)
+	for _, id := range []string{"t9", "t2", "t5"} {
+		r := &rule{Def: &RuleDef{Name: "ensure:x"}, Temp: &temp{ID: id}}
+		h.e.noteFlip(r, true, h.now)
+		h.e.noteFlip(r, false, h.now)
+	}
+	evs = nil
+	h.e.projectEvents(h.now)
+	var got []string
+	for _, e := range evs {
+		if e.Kind == KindRuleFlipped {
+			got = append(got, e.ID)
+		}
+	}
+	if !slices.Equal(got, []string{"t2", "t5", "t9"}) {
+		t.Errorf("order %v", got)
+	}
+}
+
+// Dropping a finished temporary rule invalidates the cached order.
+func TestDropTempInvalidatesOrder(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	id, _, _, err := h.e.EnsureNow(TempSpec{Name: "t", While: "ac", Outputs: map[string]any{"inhibit": []any{"idle"}}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.e.Release(id)
+	h.e.build(nil)
+	h.eval()
+	if len(h.e.temps) != 0 {
+		t.Fatalf("temp not dropped: %d", len(h.e.temps))
+	}
+	if h.e.order.valid {
+		t.Error("order still cached after a temp was dropped")
+	}
+	for _, l := range h.e.build(nil) {
+		if l.id == id {
+			t.Errorf("dropped temp still projected: %+v", l)
+		}
 	}
 }

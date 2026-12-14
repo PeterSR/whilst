@@ -15,9 +15,10 @@
 // These must run on the engine goroutine, so from any other goroutine wrap
 // them in Do: Ensure, EnsureNow, Release, Snapshot, Exports, Levels, Reload,
 // SetConfigError, RefreshAll, Apply and Evaluate. Restore runs before Run, on
-// the goroutine that will call Run (or one that starts it). New, Compile and Outputs need no engine goroutine: Compile reads only its
-// arguments, so a new config can be loaded and compiled anywhere and then
-// applied with Do(func() { e.Reload(comp) }).
+// the goroutine that will call Run (or one that starts it). New, Compile and
+// Outputs need no engine goroutine: Compile reads only its arguments, so a
+// new config can be loaded and compiled anywhere and then applied with
+// Do(func() { e.Reload(comp) }).
 //
 // Once Run has returned, Do runs nothing and returns false, and Wake,
 // Resumed, Batch and the emit functions of sources drop what they are given.
@@ -217,6 +218,9 @@ type fact struct {
 	// srcErr is set while the fact's error comes from failing to build its
 	// source.
 	srcErr bool
+	// startErr is the text of Err while it comes from creating or starting
+	// the source rather than from reading it, or "".
+	startErr string
 	// occurred counts occurrences of an event fact not yet evaluated.
 	occurred int
 	// transErr holds, per transition of a state machine, why its
@@ -387,11 +391,13 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 		default:
 			e.initial(f)
 		}
-		if ok && d.Kind != config.SrcImport && old.Err != "" && old.Def.Kind == d.Kind &&
+		if ok && d.Kind != config.SrcImport && old.Err != "" && old.Err != old.startErr && old.Def.Kind == d.Kind &&
 			old.Def.SourceKey() == d.SourceKey() && old.Def.Type == d.Type && old.Def.Transform == d.Transform {
-			// A source that is failing still fails: the reload must not
-			// show a recovery until it reports again.
-			f.Err, f.srcErr = old.Err, old.srcErr
+			// A source whose reads fail still fails: the reload must not
+			// show a recovery until it reports again. An error from
+			// creating or starting the source is not carried: the restarted
+			// source finds it again, or does not.
+			f.Err = old.Err
 		}
 		e.facts[name] = f
 	}
@@ -669,6 +675,7 @@ func (e *Engine) startSources() {
 				e.gone(f, err.Error(), now())
 			} else {
 				f.Err = err.Error()
+				f.startErr = f.Err
 			}
 			slog.Error("cannot create source", "fact", name, "error", err)
 			continue
@@ -700,7 +707,8 @@ func (e *Engine) startSources() {
 		// A source that cannot start (a service not up yet at login) is
 		// retried with backoff until the config is replaced.
 		go func(name string, src plugin.Source, ctx context.Context) {
-			delay := 5 * time.Second
+			delay := startRetryDelay
+			failed := false
 			for {
 				// Each attempt gets its own context, so the subscriptions
 				// a failed attempt did make are undone before retrying.
@@ -709,13 +717,33 @@ func (e *Engine) startSources() {
 				if err == nil {
 					// Lives until the config is replaced.
 					go func() { <-ctx.Done(); cancel() }()
+					if failed {
+						// The start error is over, also for a source that
+						// never reports (a signal).
+						e.post(func() {
+							if f := e.facts[name]; gen == e.gen && f != nil && f.startErr != "" && f.Err == f.startErr {
+								f.Err, f.startErr = "", ""
+								e.dirty = true
+							}
+						})
+					}
 					return
 				}
+				failed = true
 				cancel()
 				if ctx.Err() != nil {
 					return
 				}
-				emit(plugin.Update{Fact: name, Err: fmt.Errorf("cannot start source: %w", err)})
+				u := plugin.Update{Fact: name, Err: fmt.Errorf("cannot start source: %w", err)}
+				e.post(func() {
+					if gen != e.gen {
+						return
+					}
+					e.onUpdate(u)
+					if f := e.facts[name]; f != nil && f.Err == u.Err.Error() {
+						f.startErr = f.Err
+					}
+				})
 				if reason, ok := plugin.IsPermanent(err); ok {
 					slog.Error("cannot start source; "+reason+", not retrying", "fact", name, "error", err)
 					return

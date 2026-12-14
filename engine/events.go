@@ -328,14 +328,14 @@ func (e *Engine) projectEvents(t time.Time) {
 	e.diff(t)
 }
 
-// Levels returns every track's state. With Deps.OnEvent it is the state as of
-// the last projection, so it agrees with the events reported so far. Without
-// it nothing is projected as the engine runs, so Levels projects the current
-// state on each call, and Since is zero. It must run on the engine goroutine
-// (in Do).
+// Levels returns every track's state. Once Run has taken the baseline with
+// Deps.OnEvent set, it is the state as of the last projection, so it agrees
+// with the events reported so far. Otherwise nothing is projected as the
+// engine runs, so Levels projects the current state on each call, and Since
+// is zero. It must run on the engine goroutine (in Do).
 func (e *Engine) Levels() []Level {
 	levels := e.levels
-	if e.deps.OnEvent == nil {
+	if e.deps.OnEvent == nil || !e.baselined {
 		levels = e.build(nil)
 	}
 	out := make([]Level, len(levels))
