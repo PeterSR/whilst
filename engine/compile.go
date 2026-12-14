@@ -151,6 +151,8 @@ func Compile(cfg *config.Config, outputs []plugin.Output) (*Compiled, error) {
 		switch {
 		case n == "":
 			return nil, fmt.Errorf("an output has no name")
+		case strings.Contains(n, ":"):
+			return nil, fmt.Errorf("output name %q contains a colon (the event log names an item OUTPUT:KEY, so the name must not)", n)
 		case config.IsRuleKey(n):
 			return nil, fmt.Errorf("output %q has the name of a rule key", n)
 		case byName[n] != nil:

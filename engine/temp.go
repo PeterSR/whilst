@@ -28,11 +28,35 @@ type temp struct {
 	Owner   string // holder id of an attached caller; see plugin.Lifetimes
 	Created time.Time
 	gone    bool // released, or its owner exited
+	ended   bool // temp.ended was reported (see endTemp)
 	unwatch func()
 }
 
 func (t *temp) finished(at time.Time) bool {
 	return t.gone || (!t.Until.IsZero() && !at.Before(t.Until))
+}
+
+// hasTemp reports whether t belongs to a rule in e.temps. A reload replaces the
+// rule but keeps its temp.
+func (e *Engine) hasTemp(t *temp) bool {
+	for _, r := range e.temps {
+		if r.Temp == t {
+			return true
+		}
+	}
+	return false
+}
+
+// endTemp reports temp.ended for r at time t, at most once per temporary
+// rule: Release, the Lifetimes callback and Evaluate (expiry) all call it, and
+// a rule can be released after it expired, or its caller can exit after
+// dropFinishedTemps unwatched it.
+func (e *Engine) endTemp(r *rule, reason string, t time.Time) {
+	if r.Temp.ended {
+		return
+	}
+	r.Temp.ended = true
+	e.emitEdge(KindTempEnded, r.Def.Name, r.Temp.ID, "", "", "", map[string]any{"reason": reason}, t)
 }
 
 // ErrNoOutputs is returned by Ensure when the spec names no outputs.
@@ -105,9 +129,13 @@ func (e *Engine) Ensure(spec TempSpec, sender string) (string, error) {
 		tmp.Owner = sender
 		cancel, err := e.deps.Lifetimes.Watch(sender, func() {
 			e.post(func() {
+				if !e.hasTemp(tmp) {
+					return // Ensure failed after Watch, so nobody has this id; or it is gone
+				}
 				if !tmp.gone {
 					slog.Info("caller exited; dropping temporary rule", "rule", r.Def.Name)
 					tmp.gone = true
+					e.endTemp(r, "caller gone", now())
 					e.dirty = true
 					e.reasons = append(e.reasons, "the caller of "+r.Def.Name+" exited")
 				}
@@ -127,6 +155,11 @@ func (e *Engine) Ensure(spec TempSpec, sender string) (string, error) {
 	slog.Info("added temporary rule", "rule", r.Def.Name, "while", r.Def.While.Source, "until", spec.Until)
 	e.dirty = true
 	e.reasons = append(e.reasons, "temporary rule "+r.Def.Name+" added")
+	d := map[string]any{"attached": spec.Attach}
+	if !r.Temp.Until.IsZero() {
+		d["until"] = r.Temp.Until.Format(time.RFC3339Nano)
+	}
+	e.emitEdge(KindTempAdded, r.Def.Name, id, "", "", "", d, t)
 	return id, nil
 }
 
@@ -189,12 +222,14 @@ func (e *Engine) EnsureNow(spec TempSpec, sender string) (id string, problems []
 // engine goroutine.
 func (e *Engine) Release(id string) int {
 	n := 0
+	t := now()
 	for _, r := range e.temps {
 		if r.Temp.gone {
 			continue
 		}
 		if id == "" || r.Temp.ID == id || r.Def.Name == id || r.Def.Name == "ensure:"+id {
 			r.Temp.gone = true
+			e.endTemp(r, "released", t)
 			n++
 		}
 	}
@@ -211,6 +246,9 @@ func (e *Engine) dropFinishedTemps(t time.Time) {
 	kept := e.temps[:0]
 	for _, r := range e.temps {
 		if r.Temp.finished(t) && !r.Matched {
+			// Defensive: Evaluate's loop has already reported an expiry, and
+			// Release and the Lifetimes callback their own reasons.
+			e.endTemp(r, "expired", t)
 			if r.Temp.unwatch != nil {
 				r.Temp.unwatch()
 			}

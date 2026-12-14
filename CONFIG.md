@@ -268,7 +268,7 @@ A comparison of `since('fact')` with a literal duration, such as `since('ac') < 
 
 These cannot be used as fact names: `now`, `hour`, `minute`, `weekday`, `value`, `since`, `duration`, `timestamp`, and CEL's keywords and literals: `true`, `false`, `null`, `in`, `as`, `break`, `const`, `continue`, `else`, `for`, `function`, `if`, `import`, `let`, `loop`, `package`, `namespace`, `return`, `var`, `void`, `while`.
 
-Rule keys (`name`, `while`, `on`, `hold`, `priority`, `linger`, `enter`, `exit`, `doc`, `annotations`, `labels`) cannot be output names.
+Rule keys (`name`, `while`, `on`, `hold`, `priority`, `linger`, `enter`, `exit`, `doc`, `annotations`, `labels`) cannot be output names. Neither can a name containing a colon: the event log names an output item `OUTPUT:KEY` (such as `inhibit:sleep`), and the key may itself contain colons, so the first colon must end the output name. Compile rejects such an output.
 
 ## Persistence
 

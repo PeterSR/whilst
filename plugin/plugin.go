@@ -127,8 +127,10 @@ type Item struct {
 // Output is one output type, named by the rule key that configures it.
 type Output interface {
 	// Name is the rule key, such as "lock". It must be unique among the
-	// outputs and must not be a key that rules use themselves (see
-	// config.RuleKeys); engine.Compile rejects such outputs. It may be called from any goroutine.
+	// outputs, must not be a key that rules use themselves (see
+	// config.RuleKeys) and must not contain a colon, because the event log
+	// names an item OUTPUT:KEY. engine.Compile rejects such names among the
+	// outputs it is given. It may be called from any goroutine.
 	Name() string
 	// Parse validates a rule's value for this output. It is called on the
 	// goroutine that runs engine.Compile, on the goroutine that calls
@@ -142,7 +144,10 @@ type Output interface {
 	// when nothing changed and must not block for long. An error means some
 	// part could not be applied; it is retried later.
 	Reconcile(wants []Want) error
-	// Status lists the managed items. It is called on the engine goroutine.
+	// Status lists the managed items. It is called on the engine goroutine,
+	// and after every evaluation when the engine reports events (see
+	// engine.Deps.OnEvent), so it must be cheap and must not block. The engine
+	// does not keep the returned slices.
 	Status() []Item
 	// Save returns state to persist across restarts; it is called on the
 	// engine goroutine. Load restores it; it is called by
