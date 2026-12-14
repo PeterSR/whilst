@@ -22,6 +22,11 @@ const (
 // the same as "*"). Name and State, when not nil, must equal the event's Name
 // and State exactly. A temporary rule's name matches all its ids. Several
 // selectors in a filter are ORed.
+//
+// A removal event (Detail "removed" is true: a track that disappeared) is
+// picked only by a selector without a State. Its State field reads "removed"
+// but that is not a state the track had, so "=removed" never matches a removal
+// event; it matches a track whose value really is "removed".
 type Selector struct {
 	Kind  string  `json:"kind,omitempty"`
 	Name  *string `json:"name,omitempty"`
@@ -71,8 +76,10 @@ func (s Selector) Matches(e Event) bool {
 	if s.Name != nil && *s.Name != e.Name {
 		return false
 	}
-	if s.State != nil && *s.State != e.State {
-		return false
+	if s.State != nil {
+		if removed, _ := e.Detail["removed"].(bool); removed || *s.State != e.State {
+			return false
+		}
 	}
 	return true
 }
