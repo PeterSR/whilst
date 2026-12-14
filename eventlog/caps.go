@@ -1,0 +1,124 @@
+package eventlog
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	// MaxString is the longest string kept, in bytes.
+	MaxString = 400
+	// MaxEntries is the most entries kept in a list or a map.
+	MaxEntries = 16
+	// maxDepth bounds the nesting kept in Detail values.
+	maxDepth = 4
+)
+
+// capString makes s valid UTF-8 and cuts it to MaxString bytes on a rune
+// boundary.
+func capString(s string) string {
+	if !utf8.ValidString(s) {
+		s = fixUTF8(s)
+	}
+	if len(s) <= MaxString {
+		return s
+	}
+	n := MaxString
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func fixUTF8(s string) string {
+	out := make([]byte, 0, len(s))
+	for _, r := range s {
+		out = utf8.AppendRune(out, r)
+	}
+	return string(out)
+}
+
+// capDetail returns a deep, capped copy of a Detail map: the first
+// MaxEntries keys in sorted order, strings capped, lists and maps capped.
+func capDetail(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	return capMap(m, 0)
+}
+
+func capMap(m map[string]any, depth int) map[string]any {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) > MaxEntries {
+		keys = keys[:MaxEntries]
+	}
+	out := make(map[string]any, len(keys))
+	for _, k := range keys {
+		out[capString(k)] = capValue(m[k], depth+1)
+	}
+	return out
+}
+
+// capValue copies v into a JSON-safe form. Types outside the JSON basics
+// become their printed text, and values nested deeper than maxDepth are
+// replaced by "...".
+func capValue(v any, depth int) any {
+	switch x := v.(type) {
+	case nil, bool:
+		return x
+	case string:
+		return capString(x)
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return x
+	case float32:
+		return capFloat(float64(x))
+	case float64:
+		return capFloat(x)
+	case time.Time:
+		return capString(x.Format(time.RFC3339Nano))
+	case time.Duration:
+		return capString(x.String())
+	}
+	if depth >= maxDepth {
+		return "..."
+	}
+	switch x := v.(type) {
+	case []string:
+		n := min(len(x), MaxEntries)
+		out := make([]any, n)
+		for i := range n {
+			out[i] = capString(x[i])
+		}
+		return out
+	case []any:
+		n := min(len(x), MaxEntries)
+		out := make([]any, n)
+		for i := range n {
+			out[i] = capValue(x[i], depth+1)
+		}
+		return out
+	case map[string]any:
+		return capMap(x, depth)
+	case map[string]string:
+		m := make(map[string]any, len(x))
+		for k, s := range x {
+			m[k] = s
+		}
+		return capMap(m, depth)
+	}
+	return capString(fmt.Sprint(v))
+}
+
+func capFloat(f float64) any {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return capString(fmt.Sprint(f))
+	}
+	return f
+}
