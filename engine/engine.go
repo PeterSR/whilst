@@ -219,7 +219,8 @@ type fact struct {
 	// source.
 	srcErr bool
 	// startErr is the text of Err while it comes from creating or starting
-	// the source rather than from reading it, or "".
+	// the source rather than from reading it, or "". Not set for imports,
+	// whose error is cleared by their next reading.
 	startErr string
 	// occurred counts occurrences of an event fact not yet evaluated.
 	occurred int
@@ -391,13 +392,14 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 		default:
 			e.initial(f)
 		}
-		if ok && d.Kind != config.SrcImport && old.Err != "" && old.Err != old.startErr && old.Def.Kind == d.Kind &&
+		if ok && d.Kind != config.SrcImport && old.Err != "" && old.Def.Kind == d.Kind &&
 			old.Def.SourceKey() == d.SourceKey() && old.Def.Type == d.Type && old.Def.Transform == d.Transform {
-			// A source whose reads fail still fails: the reload must not
-			// show a recovery until it reports again. An error from
-			// creating or starting the source is not carried: the restarted
-			// source finds it again, or does not.
-			f.Err = old.Err
+			// A source that fails still fails: the reload must not show a
+			// recovery until it reports again. That holds for an error from
+			// creating or starting the source too, since starting is
+			// asynchronous: it is cleared when the restarted source starts
+			// (see startSources).
+			f.Err, f.startErr = old.Err, old.startErr
 		}
 		e.facts[name] = f
 	}
@@ -649,6 +651,19 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 }
 
+// clearStartErr clears an error that came from creating or starting f's
+// source, now that the source is there.
+func (e *Engine) clearStartErr(f *fact) {
+	if f.startErr == "" {
+		return
+	}
+	if f.Err == f.startErr {
+		f.Err = ""
+		e.dirty = true
+	}
+	f.startErr = ""
+}
+
 func (e *Engine) startSources() {
 	ctx := e.runCtx
 	if ctx == nil {
@@ -664,6 +679,7 @@ func (e *Engine) startSources() {
 			e.waiting[name] = true
 		}
 		if e.deps.NewSource == nil {
+			e.clearStartErr(f)
 			continue
 		}
 		src, err := e.deps.NewSource(f.Def.Fact)
@@ -681,6 +697,7 @@ func (e *Engine) startSources() {
 			continue
 		}
 		if src == nil {
+			e.clearStartErr(f)
 			continue
 		}
 		if f.srcErr {
@@ -707,8 +724,7 @@ func (e *Engine) startSources() {
 		// A source that cannot start (a service not up yet at login) is
 		// retried with backoff until the config is replaced.
 		go func(name string, src plugin.Source, ctx context.Context) {
-			delay := startRetryDelay
-			failed := false
+			delay := time.Duration(startRetryDelay.Load())
 			for {
 				// Each attempt gets its own context, so the subscriptions
 				// a failed attempt did make are undone before retrying.
@@ -717,19 +733,16 @@ func (e *Engine) startSources() {
 				if err == nil {
 					// Lives until the config is replaced.
 					go func() { <-ctx.Done(); cancel() }()
-					if failed {
-						// The start error is over, also for a source that
-						// never reports (a signal).
-						e.post(func() {
-							if f := e.facts[name]; gen == e.gen && f != nil && f.startErr != "" && f.Err == f.startErr {
-								f.Err, f.startErr = "", ""
-								e.dirty = true
-							}
-						})
-					}
+					// A start error (carried over a reload, or from an
+					// earlier attempt) is over, also for a source that
+					// never reports (a signal).
+					e.post(func() {
+						if f := e.facts[name]; gen == e.gen && f != nil {
+							e.clearStartErr(f)
+						}
+					})
 					return
 				}
-				failed = true
 				cancel()
 				if ctx.Err() != nil {
 					return
@@ -740,7 +753,7 @@ func (e *Engine) startSources() {
 						return
 					}
 					e.onUpdate(u)
-					if f := e.facts[name]; f != nil && f.Err == u.Err.Error() {
+					if f := e.facts[name]; f != nil && f.Def.Kind != config.SrcImport && f.Err == u.Err.Error() {
 						f.startErr = f.Err
 					}
 				})
@@ -928,7 +941,7 @@ func (e *Engine) Apply(u plugin.Update, t time.Time) {
 		// A changed value records its change itself.
 		e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(v), Reason: "read again after an error"})
 	}
-	f.Err = ""
+	f.Err, f.startErr = "", ""
 	f.reported = imported
 	r := reading{value: v, changed: u.Changed.Round(0), provisional: u.Provisional}
 	if f.Def.Event {

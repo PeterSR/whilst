@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -147,6 +148,11 @@ func TestRunEventsStartAndStop(t *testing.T) {
 	evs := log.all()
 	if evs[0].Kind != KindEngineStarted || evs[0].Detail["restored"] != true {
 		t.Fatalf("start events %+v", evs)
+	}
+	for _, e := range evs {
+		if e.Kind == KindRuleMatch {
+			t.Fatalf("the restored match was reported: %+v", e)
+		}
 	}
 	// A restored rule is matched in the baseline, but until its first
 	// evaluation (after settle) its phase and health are unknown.
@@ -454,6 +460,7 @@ type flakySource struct {
 	mu    sync.Mutex
 	fail  bool
 	tries int
+	ok    bool // a Start succeeded
 }
 
 func (s *flakySource) Start(context.Context, func(plugin.Update)) error {
@@ -463,19 +470,20 @@ func (s *flakySource) Start(context.Context, func(plugin.Update)) error {
 	if s.fail {
 		return errors.New("service not up")
 	}
+	s.ok = true
 	return nil
 }
 func (s *flakySource) Refresh()         {}
 func (s *flakySource) Describe() string { return "flaky" }
 func (s *flakySource) set(fail bool)    { s.mu.Lock(); s.fail = fail; s.mu.Unlock() }
+func (s *flakySource) started() bool    { s.mu.Lock(); defer s.mu.Unlock(); return s.ok }
 func (s *flakySource) count() int       { s.mu.Lock(); defer s.mu.Unlock(); return s.tries }
 
 const signalConfig = "[fact.s]\ntype = \"bool\"\ndbus_signal = {}\n"
 
 func fastRetry(t *testing.T) {
-	old := startRetryDelay
-	startRetryDelay = 10 * time.Millisecond
-	t.Cleanup(func() { startRetryDelay = old })
+	old := startRetryDelay.Swap(int64(10 * time.Millisecond))
+	t.Cleanup(func() { startRetryDelay.Store(old) })
 }
 
 func healthOf(h *harness, name string) (state string) {
@@ -507,9 +515,10 @@ func TestStartErrorClearsWhenStartSucceeds(t *testing.T) {
 	}
 }
 
-// A start error is not carried over a reload: the cause was fixed, and the
-// restarted source starts.
-func TestStartErrorNotCarriedOverReload(t *testing.T) {
+// A start error is carried over a reload (the restart is asynchronous, so
+// clearing it would show a false recovery) and cleared when the restarted
+// source starts.
+func TestStartErrorClearedWhenRestartedSourceStarts(t *testing.T) {
 	fastRetry(t)
 	h := newHarness(t, signalConfig, "")
 	src := &flakySource{fail: true}
@@ -518,9 +527,71 @@ func TestStartErrorNotCarriedOverReload(t *testing.T) {
 	stop := runEngine(t, h)
 	defer stop()
 	waitFor(t, h, "start error", func() bool { return has(log.all(), KindFactHealth, "s", "error") })
-	src.set(false)
-	h.e.Do(func() { h.reload(signalConfig) })
+	// The cause is fixed in the same step as the reload, so the old source
+	// cannot have started before it.
+	h.e.Do(func() {
+		src.set(false)
+		h.reload(signalConfig)
+	})
 	waitFor(t, h, "health ok", func() bool { return has(log.all(), KindFactHealth, "s", "ok") })
+}
+
+// A source that still fails to start after a reload shows no recovery
+// across it.
+func TestStillFailingStartNoFlickerOverReload(t *testing.T) {
+	fastRetry(t)
+	h := newHarness(t, signalConfig, "")
+	src := &flakySource{fail: true}
+	h.e.deps.NewSource = func(*config.Fact) (plugin.Source, error) { return src, nil }
+	log := recordEvents(h)
+	stop := runEngine(t, h)
+	defer stop()
+	waitFor(t, h, "start error", func() bool { return has(log.all(), KindFactHealth, "s", "error") })
+	n := len(log.all())
+	var tries int
+	h.e.Do(func() {
+		tries = src.count()
+		h.reload(signalConfig)
+	})
+	waitFor(t, h, "the restarted source tried", func() bool { return src.count() >= tries+3 })
+	h.e.Do(func() {})
+	for _, e := range log.all()[n:] {
+		if e.Kind == KindFactHealth && e.Name == "s" {
+			t.Errorf("fact health moved across the reload: %+v", e)
+		}
+	}
+}
+
+// A reading clears startErr along with Err.
+func TestReadingClearsStartErr(t *testing.T) {
+	h := newHarness(t, signalConfig, "")
+	f := h.e.facts["s"]
+	f.Err, f.startErr = "cannot start source: x", "cannot start source: x"
+	h.e.Apply(sourceUpdate("s", true), h.now)
+	if f.Err != "" || f.startErr != "" {
+		t.Errorf("Err %q startErr %q", f.Err, f.startErr)
+	}
+}
+
+// An import whose source cannot start keeps that error as the reason once
+// settle has expired it; a later successful start does not wipe it.
+func TestImportStartErrorSurvivesLaterStart(t *testing.T) {
+	fastRetry(t)
+	h := newHarness(t, "settle = \"20ms\"\n[fact.x]\nimport = \"up\"\n", "")
+	src := &flakySource{fail: true}
+	h.e.deps.NewSource = func(*config.Fact) (plugin.Source, error) { return src, nil }
+	stop := runEngine(t, h)
+	defer stop()
+	waitFor(t, h, "settled", func() bool { return h.e.settled && len(h.e.waiting) == 0 })
+	waitFor(t, h, "start error", func() bool { return strings.Contains(h.e.facts["x"].Err, "cannot start source") })
+	src.set(false)
+	waitFor(t, h, "a start", src.started)
+	h.e.Do(func() {})
+	var err string
+	h.e.Do(func() { err = h.e.facts["x"].Err })
+	if !strings.Contains(err, "cannot start source") {
+		t.Errorf("error wiped: %q", err)
+	}
 }
 
 // The same for a source that cannot be created.
