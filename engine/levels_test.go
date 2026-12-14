@@ -586,16 +586,20 @@ func TestImportStartErrorSurvivesLaterStart(t *testing.T) {
 	waitFor(t, h, "start error", func() bool { return strings.Contains(h.e.facts["x"].Err, "cannot start source") })
 	src.set(false)
 	waitFor(t, h, "a start", src.started)
-	h.e.Do(func() {})
-	var err string
-	h.e.Do(func() { err = h.e.facts["x"].Err })
-	if !strings.Contains(err, "cannot start source") {
-		t.Errorf("error wiped: %q", err)
+	// The goroutine posts its follow-up after Start returns, so a fence is
+	// not enough: watch for a while, and fail as soon as the error is gone.
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		var err string
+		h.e.Do(func() { err = h.e.facts["x"].Err })
+		if !strings.Contains(err, "cannot start source") {
+			t.Fatalf("error wiped: %q", err)
+		}
 	}
 }
 
-// The same for a source that cannot be created.
-func TestCreateErrorNotCarriedOverReload(t *testing.T) {
+// A create error is carried over a reload and cleared when the restarted
+// source starts.
+func TestCreateErrorClearedWhenRestartedSourceStarts(t *testing.T) {
 	h := newHarness(t, signalConfig, "")
 	broken := true
 	h.e.deps.NewSource = func(*config.Fact) (plugin.Source, error) {
