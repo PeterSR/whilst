@@ -144,7 +144,10 @@ type Output interface {
 	// when nothing changed and must not block for long. An error means some
 	// part could not be applied; it is retried later.
 	Reconcile(wants []Want) error
-	// Status lists the managed items. It is called on the engine goroutine.
+	// Status lists the managed items. It is called on the engine goroutine,
+	// and after every evaluation when the engine reports events (see
+	// engine.Deps.OnEvent), so it must be cheap and must not block. The engine
+	// does not keep the returned slices.
 	Status() []Item
 	// Save returns state to persist across restarts; it is called on the
 	// engine goroutine. Load restores it; it is called by

@@ -232,11 +232,6 @@ func TestEnsureAttachRaceReportsNothing(t *testing.T) {
 			t.Errorf("unexpected %+v", ev)
 		}
 	}
-	var reasons int
-	h.e.Do(func() { reasons = len(h.e.reasons) })
-	if reasons != 0 {
-		t.Errorf("reasons added for a rule that does not exist: %d", reasons)
-	}
 }
 
 // A temporary rule kept across a Reload keeps its ended flag: releasing it

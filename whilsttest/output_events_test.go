@@ -80,7 +80,7 @@ func TestOutputWantedByCapped(t *testing.T) {
 	comp := compileWith(t, "[fact.ac]\ntype = \"bool\"\ncommand = \"true\"\n", out)
 	sim := whilsttest.New(comp, []plugin.Output{out}, whilsttest.DefaultStart())
 	var names []string
-	for _, n := range []string{"w9", "w1", "w5", "w2", "w3", "w4", "w6", "w7", "w8", "wa", "wb", "wc", "wd", "we", "wf", "wg", "wh", "wi"} {
+	for _, n := range []string{"w01", "w02", "w03", "w04", "w05", "w06", "w07", "w08", "w09", "w10", "w11", "w12", "w13", "w14", "w15", "w16", "w17", "w18"} {
 		names = append(names, n)
 	}
 	out.items = []plugin.Item{{Key: "k", Held: true, WantedBy: names}}
@@ -88,14 +88,16 @@ func TestOutputWantedByCapped(t *testing.T) {
 	sim.Events()
 	l := level(t, sim, engine.KindOutputHeld, "script:k")
 	by, _ := l.Detail["wanted_by"].([]string)
-	if len(by) != 16 || by[0] != "w1" || l.Detail["wanted_by_count"] != 18 {
+	if len(by) != 16 || by[0] != "w01" || l.Detail["wanted_by_count"] != 18 {
 		t.Fatalf("detail %+v", l.Detail)
 	}
-	// The slice in the level is not the output's.
-	by[0] = "zzz"
-	if names[0] == "zzz" || level(t, sim, engine.KindOutputHeld, "script:k").Detail["wanted_by"].([]string)[0] != "w1" {
-		t.Error("aliased")
+	// The levels do not keep the slice the output returned: changing it
+	// afterwards changes nothing.
+	names[0] = "zzz"
+	if got := level(t, sim, engine.KindOutputHeld, "script:k").Detail["wanted_by"].([]string)[0]; got != "w01" {
+		t.Errorf("level aliases the output's slice: %q", got)
 	}
+	names[0] = "w01"
 	out.items = []plugin.Item{{Key: "k", Held: true, WantedBy: append(slices.Clone(names), "wz")}}
 	must(t, sim.Advance(0))
 	wantTexts(t, "a 19th wanter", sim.Events(), "output.held:script:k=held>held")

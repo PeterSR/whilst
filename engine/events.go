@@ -24,8 +24,8 @@ import (
 // and Prev are empty, except for machine.moved.
 //
 // Kind is one of the Kind constants, never a user string. Name is a rule or
-// fact name, and empty for engine kinds. ID is the temporary rule id for a
-// temporary rule's tracks. Detail is small and kind specific: its values are
+// fact name (OUTPUT:KEY for the output kinds), and empty for engine kinds. ID
+// is the temporary rule id for a temporary rule's tracks and temp.* edges. Detail is small and kind specific: its values are
 // strings, numbers, bools, lists of strings or (for labels) maps of strings.
 //
 // A track that appears reports its first state with Prev empty. A track that
@@ -80,7 +80,7 @@ const (
 	KindMachineMoved   = "machine.moved"   // one transition; State and Prev are the states (Detail transition, when, after, labels, pass)
 	KindEventOccurred  = "event.occurred"  // an occurrence of an event fact (Detail value, type)
 	KindTempAdded      = "temp.added"      // Ensure added a temporary rule (Detail until, attached)
-	KindTempEnded      = "temp.ended"      // released, caller gone or expired (Detail reason)
+	KindTempEnded      = "temp.ended"      // released, caller gone or expired (Detail reason); a rule added before the baseline or restored gets no temp.added but does get this
 	KindEngineStarted  = "engine.started"  // Run started (Detail restored, dropped_temps)
 	KindEngineReloaded = "engine.reloaded" // Reload applied a config (Detail rules, facts)
 	KindEngineStopping = "engine.stopping" // Run is returning
@@ -567,6 +567,8 @@ func (e *Engine) outputItems() []level {
 		}
 	}
 	clear(e.itemNamesOld)
+	// The swapped maps keep their peak capacity, which is bounded by the
+	// most items an output has listed at once.
 	e.itemNames, e.itemNamesOld = e.itemNamesOld, names
 	slices.SortStableFunc(buf, func(a, b level) int { return strings.Compare(a.name, b.name) })
 	buf = slices.CompactFunc(buf, func(a, b level) bool { return a.name == b.name })

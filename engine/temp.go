@@ -130,7 +130,7 @@ func (e *Engine) Ensure(spec TempSpec, sender string) (string, error) {
 		cancel, err := e.deps.Lifetimes.Watch(sender, func() {
 			e.post(func() {
 				if !e.hasTemp(tmp) {
-					return // Ensure failed after Watch, or the rule is gone
+					return // Ensure failed after Watch, so nobody has this id; or it is gone
 				}
 				if !tmp.gone {
 					slog.Info("caller exited; dropping temporary rule", "rule", r.Def.Name)
@@ -146,9 +146,6 @@ func (e *Engine) Ensure(spec TempSpec, sender string) (string, error) {
 		}
 		tmp.unwatch = cancel
 		if !e.deps.Lifetimes.Alive(sender) {
-			// Nobody gets this id: a gone callback already posted must
-			// report nothing (it also finds the rule absent from e.temps).
-			tmp.gone, tmp.ended = true, true
 			cancel()
 			return "", fmt.Errorf("caller already exited")
 		}
