@@ -13,12 +13,12 @@
 // StatusContext, Wake, Resumed and Batch (and the function Batch returns).
 //
 // These must run on the engine goroutine, so from any other goroutine wrap
-// them in Do: Ensure, EnsureNow, Release, Snapshot, Exports, Reload,
-// SetConfigError, RefreshAll, Apply and Evaluate. Restore runs before Run,
-// on the goroutine that will call Run (or one that starts it).
-// New, Compile and Outputs need no engine goroutine: Compile reads only its
-// arguments, so a new config can be loaded and compiled anywhere and then
-// applied with Do(func() { e.Reload(comp) }).
+// them in Do: Ensure, EnsureNow, Release, Snapshot, Exports, Levels, Reload,
+// SetConfigError, RefreshAll, Apply and Evaluate. Restore runs before Run, on
+// the goroutine that will call Run (or one that starts it). New, Compile and
+// Outputs need no engine goroutine: Compile reads only its arguments, so a
+// new config can be loaded and compiled anywhere and then applied with
+// Do(func() { e.Reload(comp) }).
 //
 // Once Run has returned, Do runs nothing and returns false, and Wake,
 // Resumed, Batch and the emit functions of sources drop what they are given.
@@ -36,7 +36,8 @@
 //   - Runner.Run: on the engine goroutine.
 //   - Lifetimes.Watch and Alive: on the engine goroutine (from Ensure); the
 //     gone callback may be called from any goroutine.
-//   - Deps.NewSource, OnExport, OnOccurrence and OnRule: on the engine goroutine.
+//   - Deps.NewSource, OnExport, OnOccurrence, OnRule and OnEvent: on the
+//     engine goroutine.
 package engine
 
 import (
@@ -90,6 +91,14 @@ type Deps struct {
 	// It runs on the engine goroutine as the update is applied and must
 	// not block or call Do.
 	OnOccurrence func(Exported)
+	// OnEvent receives every event (see Event): level changes found by
+	// a projection, which Run calls at the end of each loop iteration, and edges
+	// as they happen. Run reports engine.started after its first
+	// projection, the baseline, and engine.stopping as it returns. OnRule
+	// is unaffected. It runs on the engine goroutine and must not block or
+	// call Do (or anything else that waits for the engine goroutine):
+	// queue the event for another goroutine instead.
+	OnEvent func(Event)
 	// StatePath is where state is persisted; empty disables persistence.
 	StatePath string
 	// BootID identifies the current boot; see the state file. Values
@@ -152,6 +161,30 @@ type Engine struct {
 	// machineStuck is set when a state machine reached its limit of
 	// transitions in one evaluation, so another evaluation is scheduled.
 	machineStuck bool
+
+	// iterations counts turns of the Run loop (for tests).
+	iterations int
+	// order caches the order tracks are projected in.
+	order projOrder
+	// levels is the last projection (see projectEvents), sorted; spare is a
+	// buffer for the next one. baselined is set once the first projection
+	// was taken; events are reported only from then on.
+	levels    []level
+	spare     []level
+	baselined bool
+	// flips counts rules' changes of Matched since the last projection.
+	flips map[flipKey]*flip
+	// pass is the pass of the evaluation in progress, from 1; 0 outside
+	// Evaluate.
+	pass int
+	// levelWake is when a change of Detail held back by the rate limit is
+	// due to be reported, or zero.
+	levelWake time.Time
+	// restored is set when Restore read a state file. It does not mean rule
+	// state was applied: another boot's file is read without applying it.
+	// droppedTemps names the temporary rules it could not restore.
+	restored     bool
+	droppedTemps []string
 }
 
 // maxChanges bounds the fact changes kept between two evaluations.
@@ -185,11 +218,22 @@ type fact struct {
 	// srcErr is set while the fact's error comes from failing to build its
 	// source.
 	srcErr bool
+	// startErr is the text of Err while it comes from creating or starting
+	// the source rather than from reading it, or "". Not set for imports,
+	// whose error is cleared by their next reading.
+	startErr string
 	// occurred counts occurrences of an event fact not yet evaluated.
 	occurred int
 	// transErr holds, per transition of a state machine, why its
 	// condition could not be evaluated last time; "" when it could.
 	transErr []string
+	// transEval marks the transitions evaluated in the machine's latest
+	// step (transErr of the others is stale), and transWaiting those whose
+	// error only means an input has no confirmed value yet.
+	transEval    []bool
+	transWaiting []bool
+	// viaReload is set when a reload reset a state machine, until it moves.
+	viaReload bool
 	// steps counts the transitions a state machine took in the current
 	// evaluation, so it cannot go round in a loop; -1 before its first.
 	steps int
@@ -286,6 +330,7 @@ func now() time.Time { return time.Now().Round(0) }
 // match state by name.
 func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*rule) {
 	e.comp = comp
+	e.invalidateOrder()
 	e.facts = map[string]*fact{}
 	for name, d := range comp.Facts {
 		f := &fact{Def: d}
@@ -303,8 +348,12 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 			if s, ok := old.Value.(string); ok && slices.Contains(d.States, s) {
 				f.Value, f.Has, f.Changed, f.Updated = s, true, old.Changed, old.Updated
 				f.entered = old.entered
+				f.viaReload = old.viaReload
 			} else {
 				e.initial(f)
+				// Events report the reset as a change of the level
+				// alone, with no machine.moved.
+				f.viaReload = true
 			}
 		case carry && d.Kind == config.SrcState:
 			// A state fact keeps its value as long as it is still allowed,
@@ -343,6 +392,15 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 		default:
 			e.initial(f)
 		}
+		if ok && d.Kind != config.SrcImport && old.Err != "" && old.Def.Kind == d.Kind &&
+			old.Def.SourceKey() == d.SourceKey() && old.Def.Type == d.Type && old.Def.Transform == d.Transform {
+			// A source that fails still fails: the reload must not show a
+			// recovery until it reports again. That holds for an error from
+			// creating or starting the source too, since starting is
+			// asynchronous: it is cleared when the restarted source starts
+			// (see startSources).
+			f.Err, f.startErr = old.Err, old.startErr
+		}
 		e.facts[name] = f
 	}
 	prev := map[string]*rule{}
@@ -359,11 +417,32 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 			r.Matched, r.Since, r.FalseSince = old.Matched, old.Since, old.FalseSince
 			r.Cause, r.lingerCause, r.Fired = old.Cause, old.lingerCause, old.Fired
 			r.evaluated = old.evaluated
+			r.carryHealth(old)
 		}
 		e.rules = append(e.rules, r)
 		if name := "rule:" + d.Name; slices.Contains(comp.Config.Exports, name) {
 			e.exportRules[name] = r
 		}
+	}
+}
+
+// carryHealth carries a rule's error and hold state over a reload, so status
+// and events do not show a burst of false recoveries before the next
+// evaluation. The error carries only when the conditions are the same, and
+// Holding only when the new rule has a hold condition. Evaluation resets
+// both before use.
+func (r *rule) carryHealth(old *rule) {
+	src := func(p *expr.Program) string {
+		if p == nil {
+			return ""
+		}
+		return p.Source
+	}
+	if src(r.Def.While) == src(old.Def.While) && (r.Def.Hold == nil) == (old.Def.Hold == nil) && src(r.Def.Hold) == src(old.Def.Hold) {
+		r.Err, r.Waiting = old.Err, old.Waiting
+	}
+	if r.Def.Hold != nil {
+		r.Holding = old.Holding
 	}
 }
 
@@ -481,8 +560,14 @@ func (e *Engine) Run(ctx context.Context) error {
 	// Re-apply restored rule state (same boot) at once rather than after
 	// settle, so a restart of whilst does not drop locks for seconds.
 	e.reconcile()
+	// The baseline: what Restore and the first reconcile did is not
+	// reported.
+	e.projectEvents(now())
 	timer := time.NewTimer(time.Until(e.settleBy))
 	defer timer.Stop()
+	// levelOnly is set when the timer was set for a held back level text
+	// alone.
+	levelOnly := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -491,8 +576,13 @@ func (e *Engine) Run(ctx context.Context) error {
 		case fn := <-e.ch:
 			fn()
 		case <-timer.C:
-			e.dirty = true
+			// A wake for a held back level text needs no evaluation.
+			if !levelOnly {
+				e.dirty = true
+			}
 		}
+		levelOnly = false
+		e.iterations++
 	drain:
 		for {
 			select {
@@ -520,6 +610,12 @@ func (e *Engine) Run(ctx context.Context) error {
 			e.dirty = false
 			e.Evaluate(t)
 		}
+		if batchEnd.IsZero() {
+			// Every iteration, dirty or not: a change nothing marks dirty
+			// (a config error, a source recovering with the same value) is
+			// still seen. An open batch is reported once it ends.
+			e.projectEvents(t)
+		}
 		wake := e.nextWake
 		switch {
 		case !e.settled:
@@ -533,6 +629,16 @@ func (e *Engine) Run(ctx context.Context) error {
 		if len(e.waiting) > 0 && e.settleBy.After(t) && (wake.IsZero() || e.settleBy.Before(wake)) {
 			wake = e.settleBy
 		}
+		// Not while a batch is open: nothing is projected then, so the wake
+		// would not clear and the timer would fire again at once.
+		if lw := e.levelWake; batchEnd.IsZero() && !lw.IsZero() && (wake.IsZero() || lw.Before(wake)) {
+			// A held back change of a level's Detail falls due; it is
+			// reported even if nothing else happens.
+			wake, levelOnly = lw, true
+			if limit := t.Add(textEvery); lw.After(limit) {
+				wake = limit // the clock stepped back
+			}
+		}
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
@@ -543,6 +649,19 @@ func (e *Engine) Run(ctx context.Context) error {
 			timer.Reset(max(time.Until(wake), time.Millisecond))
 		}
 	}
+}
+
+// clearStartErr clears an error that came from creating or starting f's
+// source, now that the source is there.
+func (e *Engine) clearStartErr(f *fact) {
+	if f.startErr == "" {
+		return
+	}
+	if f.Err == f.startErr {
+		f.Err = ""
+		e.dirty = true
+	}
+	f.startErr = ""
 }
 
 func (e *Engine) startSources() {
@@ -560,6 +679,7 @@ func (e *Engine) startSources() {
 			e.waiting[name] = true
 		}
 		if e.deps.NewSource == nil {
+			e.clearStartErr(f)
 			continue
 		}
 		src, err := e.deps.NewSource(f.Def.Fact)
@@ -571,11 +691,13 @@ func (e *Engine) startSources() {
 				e.gone(f, err.Error(), now())
 			} else {
 				f.Err = err.Error()
+				f.startErr = f.Err
 			}
 			slog.Error("cannot create source", "fact", name, "error", err)
 			continue
 		}
 		if src == nil {
+			e.clearStartErr(f)
 			continue
 		}
 		if f.srcErr {
@@ -602,7 +724,7 @@ func (e *Engine) startSources() {
 		// A source that cannot start (a service not up yet at login) is
 		// retried with backoff until the config is replaced.
 		go func(name string, src plugin.Source, ctx context.Context) {
-			delay := 5 * time.Second
+			delay := time.Duration(startRetryDelay.Load())
 			for {
 				// Each attempt gets its own context, so the subscriptions
 				// a failed attempt did make are undone before retrying.
@@ -611,13 +733,30 @@ func (e *Engine) startSources() {
 				if err == nil {
 					// Lives until the config is replaced.
 					go func() { <-ctx.Done(); cancel() }()
+					// A start error (carried over a reload, or from an
+					// earlier attempt) is over, also for a source that
+					// never reports (a signal).
+					e.post(func() {
+						if f := e.facts[name]; gen == e.gen && f != nil {
+							e.clearStartErr(f)
+						}
+					})
 					return
 				}
 				cancel()
 				if ctx.Err() != nil {
 					return
 				}
-				emit(plugin.Update{Fact: name, Err: fmt.Errorf("cannot start source: %w", err)})
+				u := plugin.Update{Fact: name, Err: fmt.Errorf("cannot start source: %w", err)}
+				e.post(func() {
+					if gen != e.gen {
+						return
+					}
+					e.onUpdate(u)
+					if f := e.facts[name]; f != nil && f.Def.Kind != config.SrcImport && f.Err == u.Err.Error() {
+						f.startErr = f.Err
+					}
+				})
 				if reason, ok := plugin.IsPermanent(err); ok {
 					slog.Error("cannot start source; "+reason+", not retrying", "fact", name, "error", err)
 					return
@@ -662,6 +801,11 @@ func (e *Engine) shutdown() {
 	for _, o := range e.outputs {
 		o.Close()
 	}
+	// The last projection, even while a batch is open: shutdown neither
+	// drains nor evaluates.
+	t := now()
+	e.projectEvents(t)
+	e.emitEdge(KindEngineStopping, "", "", "", "", "", nil, t)
 }
 
 // RefreshAll asks every source to re-read, for example after resume. It must
@@ -797,7 +941,7 @@ func (e *Engine) Apply(u plugin.Update, t time.Time) {
 		// A changed value records its change itself.
 		e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(v), Reason: "read again after an error"})
 	}
-	f.Err = ""
+	f.Err, f.startErr = "", ""
 	f.reported = imported
 	r := reading{value: v, changed: u.Changed.Round(0), provisional: u.Provisional}
 	if f.Def.Event {
@@ -838,6 +982,9 @@ func (e *Engine) occur(f *fact, r reading, t time.Time) {
 	e.dirty = true
 	e.note(plugin.Cause{Fact: f.Def.Name, To: fmtCause(r.value), Event: true})
 	slog.Info("event", "fact", f.Def.Name, "value", value.Format(r.value))
+	if e.eventsOn() {
+		e.emitEdge(KindEventOccurred, f.Def.Name, "", "", "", "", map[string]any{"value": valueState(r.value), "type": value.Kind(r.value)}, t)
+	}
 	if e.deps.OnOccurrence != nil && slices.Contains(e.comp.Config.Exports, f.Def.Name) {
 		e.deps.OnOccurrence(exportedFact(f))
 	}
@@ -1053,6 +1200,7 @@ func (e *Engine) storeReading(f *fact, r reading, t time.Time, by string) {
 	}
 	e.note(c)
 	f.Value, f.Has, f.Provisional = r.value, true, r.provisional
+	f.viaReload = false
 	e.dirty = true
 }
 
@@ -1090,7 +1238,9 @@ func (e *Engine) Evaluate(t time.Time) {
 	}
 	e.machineStuck = false
 	fired := false
+	defer func() { e.pass = 0 }()
 	for pass := 0; ; pass++ {
+		e.pass = pass + 1
 		changed := e.computeDerived(t)
 		var exits, enters, flips []*rule
 		vars := e.vars()
@@ -1227,6 +1377,7 @@ func (e *Engine) fireOn(vars map[string]any, ctx *expr.Context, t time.Time) boo
 		}
 		m, err := r.Def.While.EvalBool(vars, ctx)
 		r.Waiting = false
+		r.evaluated = true
 		if p := e.provisionalInput(r.Def.While.Facts); p != "" && err == nil {
 			err = fmt.Errorf("waiting for a first reading of %s", p)
 			r.Waiting = true
@@ -1247,6 +1398,9 @@ func (e *Engine) fireOn(vars map[string]any, ctx *expr.Context, t time.Time) boo
 		r.Cause = e.causesFor(r, t)
 		slog.Info("rule fires", "rule", r.Def.Name, "on", r.Def.On, "occurrences", f.occurred, "cause", causeText(r.Cause))
 		e.ruleChanged(r, false, true, t)
+		if e.eventsOn() {
+			e.emitEdge(KindRuleFired, r.Def.Name, "", "", "", causeText(r.Cause), map[string]any{"on": r.Def.On, "occurrences": f.occurred}, t)
+		}
 		changed = e.runActions(r.Def.Name, "enter", r.Def.Enter, r.Cause, "rule "+r.Def.Name, t) || changed
 	}
 	return changed
@@ -1311,6 +1465,8 @@ func (e *Engine) stepMachine(f *fact, vars map[string]any, ctx *expr.Context, t 
 	}
 	if len(f.transErr) != len(f.Def.Trans) {
 		f.transErr = make([]string, len(f.Def.Trans))
+		f.transEval = make([]bool, len(f.Def.Trans))
+		f.transWaiting = make([]bool, len(f.Def.Trans))
 	}
 	if f.steps < 0 {
 		f.Err, f.steps = "", 0
@@ -1319,11 +1475,15 @@ func (e *Engine) stepMachine(f *fact, vars map[string]any, ctx *expr.Context, t 
 	for {
 		state, _ := f.Value.(string)
 		var take *TransDef
+		// Health reads only the transitions of this, the latest step.
+		clear(f.transEval)
+		clear(f.transWaiting)
 		for i, tr := range f.Def.Trans {
 			if !tr.leaves(state) {
 				continue
 			}
-			ok, err := e.transReady(f, tr, vars, ctx, t)
+			ok, waiting, err := e.transReady(f, tr, vars, ctx, t)
+			f.transEval[i], f.transWaiting[i] = true, waiting
 			f.transErr[i] = ""
 			if err != nil {
 				f.transErr[i] = err.Error()
@@ -1349,9 +1509,10 @@ func (e *Engine) stepMachine(f *fact, vars map[string]any, ctx *expr.Context, t 
 		f.steps++
 		cause := e.transCause(f, take, state)
 		f.Value, f.Changed, f.Updated, f.Provisional = take.To, t, t, false
-		f.entered = time.Time{}
+		f.entered, f.viaReload = time.Time{}, false
 		e.note(plugin.Cause{Fact: name, From: fmtCause(state), To: fmtCause(take.To), By: "transition"})
 		slog.Info("state machine moves", "fact", name, "from", state, "to", take.To, "cause", causeText(cause))
+		e.machineMoved(f, take, state, cause, t)
 		vars[name] = take.To
 		if len(take.Do) > 0 {
 			tname := name + ":" + state + "->" + take.To
@@ -1374,25 +1535,26 @@ func (f *fact) inState() time.Time {
 }
 
 // transReady reports whether a transition can be taken now. A condition
-// that reads a guess, or cannot be evaluated, does not hold.
-func (e *Engine) transReady(f *fact, tr *TransDef, vars map[string]any, ctx *expr.Context, t time.Time) (bool, error) {
+// that reads a guess, or cannot be evaluated, does not hold; waiting is set
+// when the error only means an input has no confirmed value yet.
+func (e *Engine) transReady(f *fact, tr *TransDef, vars map[string]any, ctx *expr.Context, t time.Time) (ok, waiting bool, err error) {
 	if tr.After > 0 && t.Before(f.inState().Add(tr.After)) {
-		return false, nil
+		return false, false, nil
 	}
 	if tr.When == nil {
-		return true, nil
+		return true, false, nil
 	}
 	if p := e.provisionalInput(tr.When.Facts); p != "" {
-		return false, fmt.Errorf("waiting for a first reading of %s", p)
+		return false, true, fmt.Errorf("waiting for a first reading of %s", p)
 	}
-	ok, err := tr.When.EvalBool(vars, ctx)
+	ok, err = tr.When.EvalBool(vars, ctx)
 	if err != nil {
 		if p := e.missingInput(tr.When.Facts); p != "" {
-			return false, fmt.Errorf("waiting for a first reading of %s", p)
+			return false, true, fmt.Errorf("waiting for a first reading of %s", p)
 		}
-		return false, err
+		return false, false, err
 	}
-	return ok, nil
+	return ok, false, nil
 }
 
 // transCause is why a transition is taken now: the changes among what its

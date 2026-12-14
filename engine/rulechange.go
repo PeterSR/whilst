@@ -18,8 +18,12 @@ type RuleChange struct {
 	Cause string
 }
 
-// ruleChanged reports a change to Deps.OnRule.
+// ruleChanged reports a change to Deps.OnRule, and counts it for
+// rule.flipped events.
 func (e *Engine) ruleChanged(r *rule, matched, fired bool, t time.Time) {
+	if !fired {
+		e.noteFlip(r, matched, t)
+	}
 	if e.deps.OnRule == nil {
 		return
 	}

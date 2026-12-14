@@ -123,6 +123,7 @@ func (e *Engine) Ensure(spec TempSpec, sender string) (string, error) {
 		}
 	}
 	e.temps = append(e.temps, r)
+	e.invalidateOrder()
 	slog.Info("added temporary rule", "rule", r.Def.Name, "while", r.Def.While.Source, "until", spec.Until)
 	e.dirty = true
 	e.reasons = append(e.reasons, "temporary rule "+r.Def.Name+" added")
@@ -218,8 +219,12 @@ func (e *Engine) dropFinishedTemps(t time.Time) {
 		}
 		kept = append(kept, r)
 	}
+	changed := len(kept) != len(e.temps)
 	for i := len(kept); i < len(e.temps); i++ {
 		e.temps[i] = nil
 	}
 	e.temps = kept
+	if changed {
+		e.invalidateOrder()
+	}
 }

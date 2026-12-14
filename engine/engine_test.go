@@ -27,14 +27,14 @@ func (a *fakeActions) Run(rule, event string, acts []config.Action) {
 }
 
 type harness struct {
-	t       *testing.T
+	t       testing.TB
 	e       *Engine
 	locker  *fake.Locks
 	actions *fakeActions
 	now     time.Time
 }
 
-func newHarness(t *testing.T, src string, statePath string) *harness {
+func newHarness(t testing.TB, src string, statePath string) *harness {
 	t.Helper()
 	cfg, err := parseConfig(src)
 	if err != nil {

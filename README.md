@@ -116,7 +116,7 @@ The config's `export` list names facts and rule match states to publish. Applica
 | `engine.Deps.OnOccurrence func(engine.Exported)` | Every occurrence of an exported event fact as it arrives, including repeats and occurrences grouped into one rule evaluation. Use this callback to forward live occurrences. A transport applies each one with `share.Occurrence`, which counts it on the importer. |
 | `engine.Deps.OnRule func(engine.RuleChange)` | Every change of a rule's matched state (true while it holds or lingers, as in the status), including rules added with `Ensure`, and one call with `Fired` set per run of an `on` rule. A rule removed by a reload while it matched reports false; a reload that keeps its state, and restoring state, report nothing. `At` is the engine's time of the change and `Cause` the text status shows. Calls come in the order the engine applies the changes, after the state is updated. Like `OnExport` it runs on the engine goroutine and must not block or call `Do`. |
 
-All three callbacks (`OnExport`, `OnOccurrence` and `OnRule`) run on the engine goroutine. They must return promptly and must not call `Do`. Queue any transport I/O for another goroutine.
+All three callbacks (`OnExport`, `OnOccurrence` and `OnRule`), like `OnEvent` (see [Events](#events)), run on the engine goroutine. They must return promptly and must not call `Do`. Queue any transport I/O for another goroutine.
 
 An application supplies import sources through `Deps.NewSource`. The fact's `Spec` is a `config.ImportSpec` with `From` and `Fact`. The CEL-free `share` package exposes `Encode(share.Exported) ([]byte, error)` and `Decode([]byte) (share.Exported, error)`. `engine.Exported` is an alias of `share.Exported`. The codec preserves integers, doubles, booleans, strings, timestamps, durations, lists, maps and null, keeping their kinds on the wire. The importing engine stores values in its normal form, so durations and timestamps are held as local facts hold them (a duration string such as `2m0s`, an RFC 3339 timestamp string). The codec rejects NaN and infinities.
 
@@ -128,6 +128,29 @@ Use `share.Update(localName string, e share.Exported) plugin.Update` to feed sna
 - `Gone string` clears the value and shows the reason in status. Use it when an exporter disconnects. `Err` alone reports a read error and preserves the last value.
 
 In tests, `(*whilsttest.Sim).Apply(...plugin.Update) error` feeds source updates at the virtual clock. TOML scenarios can use `step.import` to supply a reading with a change time, a guess, or a `gone` reason.
+
+### Events
+
+`engine.Deps.OnEvent func(engine.Event)` reports what the engine does as it happens, for an event log, a dashboard or a statusline. There are two sorts of event:
+
+- **Levels** are states that last. Each track has a kind, a name (a rule or a fact), for a temporary rule its id, a state and a `Since` time. The engine projects its state into tracks at the end of every iteration of `Run` (not while a `Batch` is open), compares the projection with the last one, and reports one event per difference with the old state in `Prev`. `(*engine.Engine).Levels()` returns the last projection, so it agrees with the events reported so far.
+- **Edges** are moments the diff cannot see, reported as they happen: `rule.fired` (a rule with `on` ran), `rule.flipped` (a rule's match changed more than once between two projections), `machine.moved` (each transition taken), `event.occurred`, `engine.started` (after the first projection, the baseline, which is not reported), `engine.reloaded` and `engine.stopping` (after a last projection).
+
+| Level kind | States |
+|---|---|
+| `rule.match` | `matched`, `unmatched` (not for rules with `on`) |
+| `rule.phase` | `off` when not matched; `unknown` while its health is not `ok`; `holding`; `lingering` (Detail `until`); `condition` (not for rules with `on`) |
+| `rule.health` | `unknown` until first evaluated, `ok`, `waiting` (for a first reading of an input), `error` (Detail `error`) |
+| `machine.state` | the machine's state (Detail `via: reload` after a reload reset it) |
+| `machine.health` | `ok`, `waiting`, `error`, over the transitions evaluated in the machine's latest step (Detail `transitions`, their ids, and `error`) |
+| `fact.value` | the value: a string as is, anything else as compact JSON (Detail `type`); for `state` facts and facts with `log_changes = true` |
+| `fact.quality` | `none`, `guess`, `known` |
+| `fact.health` | `ok`, `waiting` (an import or source not reported yet at start), `error` (Detail `error`) |
+| `engine.config` | `ok`, `error` (Detail `error`) |
+
+Kinds never contain a user string. A track that appears reports its first state with an empty `Prev`; one that disappears (a rule or fact removed by a reload, a temporary rule dropped) reports `removed`, with Detail `removed: true`, and a `rule.match` or `rule.phase` track first reports its resting state (`unmatched`, `off`). A change of Detail alone is reported with `State` equal to `Prev`; for health tracks at most once a minute, the last one when the minute is up. Within one projection, events come by kind in the table order, then by name, then by temporary rule id; edges come before the diff, and edges from an evaluation carry its `pass` in Detail. `OnEvent` runs on the engine goroutine and must not block or call `Do`. `OnRule` is unchanged.
+
+Only `Run` projects: an application that drives `Evaluate` itself, without `Run`, gets no events at all, and `Levels()` builds the current state fresh. Without `OnEvent`, `Run` does not project at all, and `Levels()` builds the current state on each call, with a zero `Since`. `whilsttest` reaches the projection through an internal hook, and checks after every evaluation that the levels rebuilt from the events equal `Levels()`.
 
 ## Talking to a running engine
 
@@ -177,7 +200,7 @@ if err != nil {
 }
 ```
 
-- **Through `Do` only**: `Ensure`, `EnsureNow`, `Release`, `Snapshot`, `Exports`, `Reload`, `SetConfigError`, `RefreshAll`, `Apply` and `Evaluate` must run on the engine goroutine.
+- **Through `Do` only**: `Ensure`, `EnsureNow`, `Release`, `Snapshot`, `Exports`, `Levels`, `Reload`, `SetConfigError`, `RefreshAll`, `Apply` and `Evaluate` must run on the engine goroutine.
 - **From any goroutine**: `Do`, `Wake` (evaluate soon), `Resumed` (the machine woke from sleep; every source re-reads) and `Batch` (hold back evaluation while updates that belong together arrive, such as two properties from one D-Bus signal reaching two sources; call the returned function when done).
 - **Before `Run`**: `Restore`. `Do` called before `Run` starts waits for it.
 - **After `Run` returns**, `Do` runs nothing and returns `false` at once, so a late request cannot hang; `Wake`, `Resumed` and the `emit` functions of sources drop what they get.

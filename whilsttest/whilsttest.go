@@ -11,16 +11,27 @@
 //
 // Scenario files describe the same as TOML, for an application's test
 // command; see ParseScenario.
+//
+// After every evaluation the Sim projects the engine's levels, as Run does
+// at the end of each loop iteration, and checks that the levels rebuilt from
+// the events reported so far equal the engine's Levels. A mismatch is a bug
+// in the engine and is returned as an error by the call that found it.
+//
+// A change of a health level's text that the engine holds back for a minute
+// (see engine.Event) is released by the Sim at the first evaluation after it
+// is due; unlike Run, the Sim does not wake for it.
 package whilsttest
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 	"time"
 
 	"github.com/PeterSR/whilst/config"
 	"github.com/PeterSR/whilst/engine"
+	"github.com/PeterSR/whilst/internal/enginehook"
 	"github.com/PeterSR/whilst/plugin"
 	"github.com/PeterSR/whilst/value"
 )
@@ -45,7 +56,13 @@ type Sim struct {
 	outputs []plugin.Output
 	now     time.Time
 	ran     []Action
+	events  []engine.Event
+	// rebuilt holds the levels rebuilt from the baseline and every level
+	// event since.
+	rebuilt map[levelKey]engine.Level
 }
+
+type levelKey struct{ kind, name, id string }
 
 type recorder struct{ s *Sim }
 
@@ -63,8 +80,75 @@ func New(comp *engine.Compiled, outputs []plugin.Output, start time.Time) *Sim {
 		NewSource: func(*config.Fact) (plugin.Source, error) { return nil, nil },
 		Outputs:   outputs,
 		Actions:   recorder{s},
+		OnEvent:   s.record,
 	})
+	// The baseline, as Run takes it when it starts.
+	enginehook.Project(s.e, start)
+	s.rebuilt = map[levelKey]engine.Level{}
+	for _, l := range s.e.Levels() {
+		s.rebuilt[levelKey{l.Kind, l.Name, l.ID}] = l
+	}
 	return s
+}
+
+func (s *Sim) record(ev engine.Event) {
+	s.events = append(s.events, ev)
+	if !engine.LevelKind(ev.Kind) {
+		return
+	}
+	k := levelKey{ev.Kind, ev.Name, ev.ID}
+	if removed, _ := ev.Detail["removed"].(bool); removed {
+		delete(s.rebuilt, k)
+		return
+	}
+	l, ok := s.rebuilt[k]
+	if !ok || l.State != ev.State {
+		l.Since = ev.At
+	}
+	l.Kind, l.Name, l.ID, l.State, l.Detail = ev.Kind, ev.Name, ev.ID, ev.State, ev.Detail
+	s.rebuilt[k] = l
+}
+
+// project ends an iteration as Run does: the engine reports the levels that
+// changed, and the levels rebuilt from the events must match its own.
+func (s *Sim) project() error {
+	enginehook.Project(s.e, s.now)
+	levels := s.e.Levels()
+	if len(levels) != len(s.rebuilt) {
+		return fmt.Errorf("at %s: %d levels rebuilt from events, the engine has %d", s.now, len(s.rebuilt), len(levels))
+	}
+	for _, l := range levels {
+		r, ok := s.rebuilt[levelKey{l.Kind, l.Name, l.ID}]
+		if !ok || r.State != l.State || !r.Since.Equal(l.Since) || !reflect.DeepEqual(r.Detail, l.Detail) {
+			return fmt.Errorf("at %s: level %s:%s#%s rebuilt from events as %+v, the engine has %+v", s.now, l.Kind, l.Name, l.ID, r, l)
+		}
+	}
+	return nil
+}
+
+// evaluate evaluates at the current time and projects.
+func (s *Sim) evaluate() error {
+	s.e.Evaluate(s.now)
+	return s.project()
+}
+
+// Events returns the events the engine reported since the last call, in
+// order.
+func (s *Sim) Events() []engine.Event {
+	out := slices.Clone(s.events)
+	s.events = s.events[:0]
+	return out
+}
+
+// Levels returns the engine's levels as of the last evaluation.
+func (s *Sim) Levels() []engine.Level { return s.e.Levels() }
+
+// Reload switches to another compiled config, as a reload of the
+// application does, and evaluates.
+func (s *Sim) Reload(comp *engine.Compiled) error {
+	s.e.Reload(comp)
+	s.comp = comp
+	return s.evaluate()
 }
 
 // Engine returns the engine, for checks the Sim does not offer.
@@ -117,8 +201,7 @@ func (s *Sim) Apply(updates ...plugin.Update) error {
 	for _, u := range updates {
 		s.e.Apply(u, s.now)
 	}
-	s.e.Evaluate(s.now)
-	return nil
+	return s.evaluate()
 }
 
 func (s *Sim) check(name string) error {
@@ -170,11 +253,12 @@ func (s *Sim) Advance(d time.Duration) error {
 		if next.After(s.now) {
 			s.now = next
 		}
-		s.e.Evaluate(s.now)
+		if err := s.evaluate(); err != nil {
+			return err
+		}
 	}
 	s.now = end
-	s.e.Evaluate(s.now)
-	return nil
+	return s.evaluate()
 }
 
 // AdvanceTo moves the clock to t like Advance, but evaluates at t only when
@@ -194,7 +278,9 @@ func (s *Sim) AdvanceTo(t time.Time) error {
 		if next.After(s.now) {
 			s.now = next
 		}
-		s.e.Evaluate(s.now)
+		if err := s.evaluate(); err != nil {
+			return err
+		}
 	}
 	s.now = t
 	return nil
