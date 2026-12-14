@@ -122,3 +122,16 @@ func capFloat(f float64) any {
 	}
 	return f
 }
+
+// CapLevel returns l with its strings and Detail capped as Append caps an
+// event, so a Level and the events that rebuild it agree. The Detail is a
+// deep copy.
+func CapLevel(l Level) Level {
+	l.Kind = capString(l.Kind)
+	l.Name = capString(l.Name)
+	l.ID = capString(l.ID)
+	l.State = capString(l.State)
+	l.Since = l.Since.Round(0)
+	l.Detail = capDetail(l.Detail)
+	return l
+}
