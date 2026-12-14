@@ -221,6 +221,8 @@ func (l *level) cause() string {
 	return ""
 }
 
+type flipKey struct{ name, id string }
+
 // flip counts one rule's changes of Matched since the last projection.
 type flip struct {
 	name, id string
@@ -264,12 +266,15 @@ func (e *Engine) noteFlip(r *rule, matched bool, t time.Time) {
 	if r.Temp != nil {
 		id = r.Temp.ID
 	}
-	i := slices.IndexFunc(e.flips, func(f flip) bool { return f.name == r.Def.Name && f.id == id })
-	if i < 0 {
-		e.flips = append(e.flips, flip{name: r.Def.Name, id: id})
-		i = len(e.flips) - 1
+	k := flipKey{r.Def.Name, id}
+	f := e.flips[k]
+	if f == nil {
+		if e.flips == nil {
+			e.flips = map[flipKey]*flip{}
+		}
+		f = &flip{name: k.name, id: k.id}
+		e.flips[k] = f
 	}
-	f := &e.flips[i]
 	f.n++
 	f.at = t
 	if len(f.states) >= maxDetailList {
@@ -309,13 +314,17 @@ func (e *Engine) projectEvents(t time.Time) {
 		e.emitEdge(KindEngineStarted, "", "", "", "", "", d, t)
 		return
 	}
-	for _, f := range e.flips {
-		if f.n > 1 {
-			e.emitEdge(KindRuleFlipped, f.name, f.id, "", "", "", map[string]any{"changes": f.n, "states": f.states}, f.at)
+	if len(e.flips) > 0 {
+		keys := slices.SortedFunc(maps.Keys(e.flips), func(a, b flipKey) int {
+			return cmp.Or(strings.Compare(a.name, b.name), strings.Compare(a.id, b.id))
+		})
+		for _, k := range keys {
+			if f := e.flips[k]; f.n > 1 {
+				e.emitEdge(KindRuleFlipped, f.name, f.id, "", "", "", map[string]any{"changes": f.n, "states": f.states}, f.at)
+			}
 		}
+		clear(e.flips)
 	}
-	clear(e.flips)
-	e.flips = e.flips[:0]
 	e.diff(t)
 }
 

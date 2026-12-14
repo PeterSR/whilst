@@ -149,10 +149,17 @@ func TestRunEventsStartAndStop(t *testing.T) {
 	// A restored rule is matched in the baseline, but until its first
 	// evaluation (after settle) its phase and health are unknown.
 	want := map[string]string{KindRuleMatch: "matched", KindRulePhase: "unknown", KindRuleHealth: "unknown"}
+	seen := 0
 	for _, l := range baseline {
-		if l.Name == "r" && want[l.Kind] != "" && l.State != want[l.Kind] {
-			t.Errorf("restored rule in the baseline: %+v, want state %s", l, want[l.Kind])
+		if l.Name == "r" && want[l.Kind] != "" {
+			seen++
+			if l.State != want[l.Kind] {
+				t.Errorf("restored rule in the baseline: %+v, want state %s", l, want[l.Kind])
+			}
 		}
+	}
+	if seen != len(want) {
+		t.Fatalf("found %d of %d levels of rule r in the baseline %+v", seen, len(want), baseline)
 	}
 	h.e.Do(func() { h.e.Apply(sourceUpdate("ac", false), now()) })
 	waitFor(t, h, "unmatched", func() bool { return has(log.all(), KindRuleMatch, "r", "unmatched") })
@@ -397,5 +404,46 @@ func TestReloadUncompilableTempClearsWaiting(t *testing.T) {
 		if l.Kind == KindRuleHealth && l.Name == "ensure:t" && l.State != "error" {
 			t.Errorf("health %+v", l)
 		}
+	}
+}
+
+// The projection order survives an evaluation that changes no temporary
+// rule.
+func TestOrderCacheSurvivesEvaluation(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	if _, _, _, err := h.e.EnsureNow(TempSpec{Name: "t", While: "ac", Outputs: map[string]any{"inhibit": []any{"idle"}}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	h.e.build(nil)
+	if !h.e.order.valid {
+		t.Fatal("order not cached")
+	}
+	h.eval()
+	if !h.e.order.valid {
+		t.Error("an evaluation that changed no temp dropped the cached order")
+	}
+}
+
+// rule.flipped edges of one projection come by name, then temp id.
+func TestFlippedOrder(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	var evs []Event
+	h.e.deps.OnEvent = func(e Event) { evs = append(evs, e) }
+	h.e.projectEvents(h.now)
+	for _, n := range []string{"z", "a", "m"} {
+		r := &rule{Def: &RuleDef{Name: n}}
+		h.e.noteFlip(r, true, h.now)
+		h.e.noteFlip(r, false, h.now)
+	}
+	evs = nil
+	h.e.projectEvents(h.now)
+	var got []string
+	for _, e := range evs {
+		if e.Kind == KindRuleFlipped {
+			got = append(got, e.Name)
+		}
+	}
+	if !slices.Equal(got, []string{"a", "m", "z"}) {
+		t.Errorf("order %v", got)
 	}
 }

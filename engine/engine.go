@@ -14,9 +14,8 @@
 //
 // These must run on the engine goroutine, so from any other goroutine wrap
 // them in Do: Ensure, EnsureNow, Release, Snapshot, Exports, Levels, Reload,
-// SetConfigError, RefreshAll, Apply and Evaluate. Restore runs
-// before Run, on the goroutine that will call Run (or one that starts it).
-// New, Compile and Outputs need no engine goroutine: Compile reads only its
+// SetConfigError, RefreshAll, Apply and Evaluate. Restore runs before Run, on
+// the goroutine that will call Run (or one that starts it). New, Compile and Outputs need no engine goroutine: Compile reads only its
 // arguments, so a new config can be loaded and compiled anywhere and then
 // applied with Do(func() { e.Reload(comp) }).
 //
@@ -173,7 +172,7 @@ type Engine struct {
 	spare     []level
 	baselined bool
 	// flips counts rules' changes of Matched since the last projection.
-	flips []flip
+	flips map[flipKey]*flip
 	// pass is the pass of the evaluation in progress, from 1; 0 outside
 	// Evaluate.
 	pass int
@@ -387,6 +386,12 @@ func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*
 			}
 		default:
 			e.initial(f)
+		}
+		if ok && d.Kind != config.SrcImport && old.Err != "" && old.Def.Kind == d.Kind &&
+			old.Def.SourceKey() == d.SourceKey() && old.Def.Type == d.Type && old.Def.Transform == d.Transform {
+			// A source that is failing still fails: the reload must not
+			// show a recovery until it reports again.
+			f.Err, f.srcErr = old.Err, old.srcErr
 		}
 		e.facts[name] = f
 	}

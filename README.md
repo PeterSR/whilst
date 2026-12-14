@@ -150,7 +150,7 @@ In tests, `(*whilsttest.Sim).Apply(...plugin.Update) error` feeds source updates
 
 Kinds never contain a user string. A track that appears reports its first state with an empty `Prev`; one that disappears (a rule or fact removed by a reload, a temporary rule dropped) reports `removed`, with Detail `removed: true`, and a `rule.match` or `rule.phase` track first reports its resting state (`unmatched`, `off`). A change of Detail alone is reported with `State` equal to `Prev`; for health tracks at most once a minute, the last one when the minute is up. Within one projection, events come by kind in the table order, then by name, then by temporary rule id; edges come before the diff, and edges from an evaluation carry its `pass` in Detail. `OnEvent` runs on the engine goroutine and must not block or call `Do`. `OnRule` is unchanged.
 
-An application that drives the engine itself (as `whilsttest` does) calls `(*engine.Engine).Project(t)` after each group of changes; the first call takes the baseline. `whilsttest` checks after every evaluation that the levels rebuilt from the events equal `Levels()`.
+Only `Run` projects: an application that drives `Evaluate` itself, without `Run`, gets no events from the diff and no `Levels()` baseline. Without `OnEvent`, `Run` does not project at all, and `Levels()` builds the current state on each call, with a zero `Since`. `whilsttest` reaches the projection through an internal hook, and checks after every evaluation that the levels rebuilt from the events equal `Levels()`.
 
 ## Talking to a running engine
 
@@ -200,7 +200,7 @@ if err != nil {
 }
 ```
 
-- **Through `Do` only**: `Ensure`, `EnsureNow`, `Release`, `Snapshot`, `Exports`, `Levels`, `Reload`, `SetConfigError`, `RefreshAll`, `Apply`, `Evaluate` and `Project` must run on the engine goroutine.
+- **Through `Do` only**: `Ensure`, `EnsureNow`, `Release`, `Snapshot`, `Exports`, `Levels`, `Reload`, `SetConfigError`, `RefreshAll`, `Apply` and `Evaluate` must run on the engine goroutine.
 - **From any goroutine**: `Do`, `Wake` (evaluate soon), `Resumed` (the machine woke from sleep; every source re-reads) and `Batch` (hold back evaluation while updates that belong together arrive, such as two properties from one D-Bus signal reaching two sources; call the returned function when done).
 - **Before `Run`**: `Restore`. `Do` called before `Run` starts waits for it.
 - **After `Run` returns**, `Do` runs nothing and returns `false` at once, so a late request cannot hang; `Wake`, `Resumed` and the `emit` functions of sources drop what they get.

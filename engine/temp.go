@@ -219,9 +219,12 @@ func (e *Engine) dropFinishedTemps(t time.Time) {
 		}
 		kept = append(kept, r)
 	}
+	changed := len(kept) != len(e.temps)
 	for i := len(kept); i < len(e.temps); i++ {
 		e.temps[i] = nil
 	}
 	e.temps = kept
-	e.invalidateOrder()
+	if changed {
+		e.invalidateOrder()
+	}
 }

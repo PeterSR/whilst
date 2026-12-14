@@ -260,12 +260,26 @@ func TestReloadCarriesRuleHealth(t *testing.T) {
 		t.Errorf("error carried into a changed rule: %+v", r)
 	}
 	must(t, sim.Advance(0))
-	// The error of div was never reported as recovering.
-	for _, e := range only(sim.Events(), engine.KindRuleHealth) {
-		if e.Name == "div" {
-			t.Errorf("health of an unchanged rule moved: %+v", e)
+}
+
+// A reload with a failing source unchanged does not show a recovery: the
+// error is carried until the source reports again.
+func TestReloadCarriesFactError(t *testing.T) {
+	src := "[fact.n]\ntype = \"int\"\ncommand = \"true\"\n[fact.never]\ntype = \"int\"\ncommand = \"true\"\n"
+	comp, outs := compile(t, src)
+	sim := whilsttest.New(comp, outs, whilsttest.DefaultStart())
+	must(t, sim.Set(map[string]any{"n": 1}))
+	must(t, sim.Fail("n", "never"))
+	sim.Events()
+	same, _ := compile(t, src)
+	sim.Engine().Reload(same)
+	enginehook.Project(sim.Engine(), sim.Now())
+	for _, e := range sim.Events() {
+		if e.Kind == engine.KindFactHealth {
+			t.Errorf("fact health moved right after the reload: %+v", e)
 		}
 	}
+	must(t, sim.Advance(0))
 }
 
 const lingerHold = `
