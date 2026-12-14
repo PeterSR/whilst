@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -91,6 +92,7 @@ func (e *Engine) Restore() error {
 		}
 		return fmt.Errorf("%s: %w", e.deps.StatePath, err)
 	}
+	e.restored = true
 	sameBoot := st.BootID != "" && st.BootID == e.deps.BootID
 	for name, fs := range st.Facts {
 		f, ok := e.facts[name]
@@ -202,16 +204,26 @@ func (e *Engine) Restore() error {
 func (e *Engine) restoreTemps(temps []tempState) {
 	for _, ts := range temps {
 		if !ts.Spec.Until.IsZero() && !ts.Spec.Until.After(now()) {
+			e.dropTemp(ts)
 			continue
 		}
 		r, err := e.compileTemp(ts.ID, ts.Spec)
 		if err != nil {
 			slog.Warn("dropping temporary rule that no longer compiles", "id", ts.ID, "error", err)
+			e.dropTemp(ts)
 			continue
 		}
 		r.Temp.Created = ts.Created
 		r.Matched = ts.Matched
 		e.temps = append(e.temps, r)
+	}
+}
+
+// dropTemp notes a temporary rule Restore did not restore, for
+// engine.started.
+func (e *Engine) dropTemp(ts tempState) {
+	if len(e.droppedTemps) < maxDetailList {
+		e.droppedTemps = append(e.droppedTemps, "ensure:"+cmp.Or(ts.Spec.Name, ts.ID))
 	}
 }
 
@@ -304,17 +316,28 @@ func writeAtomic(path string, data []byte) error {
 }
 
 // Reload replaces the config. It must run on the engine goroutine. Fact values,
-// rule match state and temporary rules carry over by name; temporary rules
-// that no longer compile against the new facts are dropped.
+// rule state and temporary rules carry over by name; temporary rules that no
+// longer compile against the new facts keep their state until released. A
+// rule's error and hold state carry over only while its conditions are the
+// same (see Deps.OnEvent).
 func (e *Engine) Reload(comp *Compiled) {
 	oldTemps, oldFacts, oldRules := e.temps, e.facts, e.rules
 	e.stopSources()
 	e.install(comp, oldFacts, oldRules)
 	e.temps = nil
+	t := now()
 	for _, r := range oldTemps {
 		if r.Temp.gone {
 			if r.Temp.unwatch != nil {
 				r.Temp.unwatch()
+			}
+			if r.Matched {
+				// Released or orphaned, and not yet evaluated since: it
+				// stops matching here, as Evaluate would have reported.
+				r.Cause = []plugin.Cause{{Reason: "temporary rule ended"}}
+				r.Matched, r.Since, r.FalseSince = false, t, time.Time{}
+				e.ruleChanged(r, false, false, t)
+				e.runActions(r.Def.Name, "exit", r.Def.Exit, r.Cause, "rule "+r.Def.Name, t)
 			}
 			continue
 		}
@@ -330,6 +353,8 @@ func (e *Engine) Reload(comp *Compiled) {
 		}
 		nr.Temp = r.Temp
 		nr.Matched, nr.Since = r.Matched, r.Since
+		nr.evaluated, nr.Cause, nr.Fired = r.evaluated, r.Cause, r.Fired
+		nr.carryHealth(r)
 		e.temps = append(e.temps, nr)
 	}
 	// Rules that matched and are gone from the new config get their exit
@@ -341,7 +366,6 @@ func (e *Engine) Reload(comp *Compiled) {
 			kept[r.Def.Name] = true
 		}
 	}
-	t := now()
 	for _, r := range oldRules {
 		if r.Matched && !kept[r.Def.Name] {
 			slog.Info("rule removed by reload while it matched; running its exit actions", "rule", r.Def.Name)
@@ -363,6 +387,7 @@ func (e *Engine) Reload(comp *Compiled) {
 	e.configError = ""
 	e.reasons = append(e.reasons, "config reloaded")
 	slog.Info("config reloaded", "facts", len(comp.Facts), "rules", len(comp.Rules))
+	e.emitEdge(KindEngineReloaded, "", "", "", "", "", map[string]any{"facts": len(comp.Facts), "rules": len(comp.Rules)}, t)
 }
 
 func (e *Engine) outputIndex() (map[string]plugin.Output, []string) {
