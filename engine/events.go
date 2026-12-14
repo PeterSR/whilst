@@ -32,8 +32,8 @@ import (
 // disappears (a rule or fact removed by a reload, a temporary rule dropped)
 // reports State "removed" with Detail "removed" set to true, so a value that
 // happens to read "removed" is not mistaken for it. rule.match and
-// rule.phase first report their resting state (unmatched, off) if they are
-// not at rest. A change of Detail alone is reported with State equal to
+// rule.phase and output.held first report their resting state (unmatched, off,
+// released) if they are not at rest. A change of Detail alone is reported with State equal to
 // Prev; for health kinds such changes are reported at most once a minute per
 // track, and a change held back is reported when the minute is up.
 type Event struct {
@@ -70,12 +70,16 @@ const (
 	KindFactValue     = "fact.value"     // the value (Detail type); state facts and log_changes only
 	KindFactQuality   = "fact.quality"   // none, guess, known
 	KindFactHealth    = "fact.health"    // ok, waiting, error (Detail error)
+	KindOutputHeld    = "output.held"    // held, released (Detail wanted_by); Name is OUTPUT:KEY
+	KindOutputHealth  = "output.health"  // ok, error (Detail error); Name is OUTPUT:KEY
 	KindEngineConfig  = "engine.config"  // ok, error (Detail error)
 
 	KindRuleFired      = "rule.fired"      // a rule with on ran (Detail on, occurrences, pass)
 	KindRuleFlipped    = "rule.flipped"    // a rule changed more than once between projections (Detail changes, states)
 	KindMachineMoved   = "machine.moved"   // one transition; State and Prev are the states (Detail transition, when, after, labels, pass)
 	KindEventOccurred  = "event.occurred"  // an occurrence of an event fact (Detail value, type)
+	KindTempAdded      = "temp.added"      // Ensure added a temporary rule (Detail until, attached)
+	KindTempEnded      = "temp.ended"      // released, caller gone or expired (Detail reason)
 	KindEngineStarted  = "engine.started"  // Run started (Detail restored, dropped_temps)
 	KindEngineReloaded = "engine.reloaded" // Reload applied a config (Detail rules, facts)
 	KindEngineStopping = "engine.stopping" // Run is returning
@@ -106,7 +110,8 @@ const (
 	kFactValue
 	kFactQuality
 	kFactHealth
-	// Output items (output.held, output.health) go here.
+	kOutputHeld
+	kOutputHealth
 	kEngineConfig
 )
 
@@ -119,6 +124,8 @@ var kindNames = [...]string{
 	kFactValue:     KindFactValue,
 	kFactQuality:   KindFactQuality,
 	kFactHealth:    KindFactHealth,
+	kOutputHeld:    KindOutputHeld,
+	kOutputHealth:  KindOutputHealth,
 	kEngineConfig:  KindEngineConfig,
 }
 
@@ -130,13 +137,15 @@ func (k kind) rest() string {
 		return "unmatched"
 	case kRulePhase:
 		return "off"
+	case kOutputHeld:
+		return "released"
 	}
 	return ""
 }
 
 // health reports whether changes of Detail alone are rate limited.
 func (k kind) health() bool {
-	return k == kRuleHealth || k == kMachineHealth || k == kFactHealth
+	return k == kRuleHealth || k == kMachineHealth || k == kFactHealth || k == kOutputHealth
 }
 
 // textEvery bounds how often a health track reports a change of its Detail
@@ -154,14 +163,17 @@ type detail struct {
 	typ   string
 	via   string
 	trans []string
+	// wantedBy is the rules that want an output item, sorted.
+	wantedBy []string
 }
 
 func (d detail) equal(o detail) bool {
-	return d.err == o.err && d.until.Equal(o.until) && d.typ == o.typ && d.via == o.via && slices.Equal(d.trans, o.trans)
+	return d.err == o.err && d.until.Equal(o.until) && d.typ == o.typ && d.via == o.via && slices.Equal(d.trans, o.trans) &&
+		slices.Equal(d.wantedBy, o.wantedBy)
 }
 
 func (d detail) toMap() map[string]any {
-	if d.err == "" && d.until.IsZero() && d.typ == "" && d.via == "" && d.trans == nil {
+	if d.err == "" && d.until.IsZero() && d.typ == "" && d.via == "" && d.trans == nil && d.wantedBy == nil {
 		return nil
 	}
 	m := map[string]any{}
@@ -179,6 +191,9 @@ func (d detail) toMap() map[string]any {
 	}
 	if d.trans != nil {
 		m["transitions"] = slices.Clone(d.trans)
+	}
+	if d.wantedBy != nil {
+		m["wanted_by"] = slices.Clone(d.wantedBy)
 	}
 	return m
 }
@@ -469,8 +484,18 @@ func ruleID(r *rule) string {
 func (e *Engine) build(buf []level) []level {
 	out := buf[:0]
 	o := e.projectionOrder()
+	var items []level
 	for k := kRuleMatch; k <= kEngineConfig; k++ {
 		switch k {
+		case kOutputHeld, kOutputHealth:
+			if k == kOutputHeld {
+				items = e.outputItems(items[:0])
+			}
+			for _, it := range items {
+				if l, ok := outputLevel(k, it); ok {
+					out = append(out, l)
+				}
+			}
 		case kRuleMatch, kRulePhase, kRuleHealth:
 			for _, r := range o.rules {
 				if l, ok := ruleLevel(k, r); ok {
@@ -492,6 +517,44 @@ func (e *Engine) build(buf []level) []level {
 		}
 	}
 	return out
+}
+
+// outputItems returns one level per output item, named OUTPUT:KEY, sorted by
+// name. The level carries the item's state as held, and outputLevel derives
+// each kind's track from it. A key an output reports twice counts once.
+func (e *Engine) outputItems(buf []level) []level {
+	for _, o := range e.outputs {
+		for _, it := range o.Status() {
+			l := level{name: o.Name() + ":" + it.Key, state: "released"}
+			if it.Held {
+				l.state = "held"
+			}
+			if len(it.WantedBy) > 0 {
+				w := slices.Clone(it.WantedBy)
+				slices.Sort(w)
+				l.d.wantedBy = w[:min(len(w), maxDetailList)]
+			}
+			l.d.err = it.Err
+			buf = append(buf, l)
+		}
+	}
+	slices.SortStableFunc(buf, func(a, b level) int { return strings.Compare(a.name, b.name) })
+	return slices.CompactFunc(buf, func(a, b level) bool { return a.name == b.name })
+}
+
+// outputLevel is the track of kind k for an output item.
+func outputLevel(k kind, it level) (level, bool) {
+	l := level{kind: k, name: it.name}
+	switch k {
+	case kOutputHeld:
+		l.state, l.d.wantedBy = it.state, it.d.wantedBy
+	case kOutputHealth:
+		l.state = "ok"
+		if it.d.err != "" {
+			l.state, l.d.err = "error", it.d.err
+		}
+	}
+	return l, true
 }
 
 func ruleHealth(r *rule) (state, err string) {

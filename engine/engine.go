@@ -1289,6 +1289,7 @@ func (e *Engine) Evaluate(t time.Time) {
 				r.Err = ""
 			}
 			if r.Temp != nil && r.Temp.finished(t) {
+				e.endTemp(r, "expired", t) // no-op when released or orphaned first
 				m = false
 			} else if err == nil {
 				m = r.linger(m, t)

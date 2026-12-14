@@ -119,7 +119,7 @@ func TestEventsOddNames(t *testing.T) {
 		t.Fatalf("level %+v", l)
 	}
 	for _, e := range sim.Events() {
-		if !strings.HasPrefix(e.Kind, "rule.") && !strings.HasPrefix(e.Kind, "fact.") && e.Kind != engine.KindEngineStarted {
+		if !strings.HasPrefix(e.Kind, "rule.") && !strings.HasPrefix(e.Kind, "fact.") && !strings.HasPrefix(e.Kind, "output.") && e.Kind != engine.KindEngineStarted {
 			t.Errorf("unexpected kind %q", e.Kind)
 		}
 	}
@@ -184,6 +184,8 @@ func TestEventsReloadAddsAndRemoves(t *testing.T) {
 		"fact.value:added=p", "fact.value:old=x>removed",
 		"fact.quality:added=known", "fact.quality:old=known>removed",
 		"fact.health:added=ok", "fact.health:old=ok>removed",
+		"output.held:inhibit:idle=held>released", "output.held:inhibit:idle=released>removed",
+		"output.health:inhibit:idle=ok>removed",
 	)
 	for _, e := range evs {
 		if e.State == engine.StateRemoved && e.Detail["removed"] != true {
@@ -363,7 +365,7 @@ func TestEventsProvisional(t *testing.T) {
 	must(t, sim.Set(map[string]any{"ac": true}))
 	wantTexts(t, "confirmed", sim.Events(),
 		"rule.match:r=unmatched>matched", "rule.phase:r=off>condition", "rule.health:r=waiting>ok",
-		"fact.quality:ac=guess>known")
+		"fact.quality:ac=guess>known", "output.held:inhibit:sleep=held", "output.health:inhibit:sleep=ok")
 }
 
 // A rule that a set action flips on and off within one evaluation leaves no
@@ -661,9 +663,12 @@ func TestEventsTempRuleTracks(t *testing.T) {
 	sim.Engine().Release(id)
 	must(t, sim.Advance(0))
 	wantTexts(t, "released", sim.Events(),
+		"temp.ended:ensure:x#"+id,
 		"rule.match:ensure:x#"+id+"=matched>unmatched", "rule.match:ensure:x#"+id+"=unmatched>removed",
 		"rule.phase:ensure:x#"+id+"=condition>off", "rule.phase:ensure:x#"+id+"=off>removed",
-		"rule.health:ensure:x#"+id+"=ok>removed")
+		"rule.health:ensure:x#"+id+"=ok>removed",
+		"output.held:inhibit:sleep=held>released", "output.held:inhibit:sleep=released>removed",
+		"output.health:inhibit:sleep=ok>removed")
 }
 
 // Detail values a reader cannot change behind the engine's back: Levels
