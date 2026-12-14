@@ -3,7 +3,6 @@ package whilsttest_test
 import (
 	"encoding/json"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -65,6 +64,53 @@ func TestOutputWantedByChanges(t *testing.T) {
 	}
 	if n := sim.Engine().Release("x"); n != 1 {
 		t.Errorf("release %d", n)
+	}
+	must(t, sim.Advance(0))
+	evs = only(sim.Events(), outKinds...)
+	wantTexts(t, "after release", evs, "output.held:inhibit:sleep=held>held")
+	if by, _ := evs[0].Detail["wanted_by"].([]string); !slices.Equal(by, []string{"r", "r2"}) {
+		t.Errorf("wanted_by %+v", evs[0].Detail)
+	}
+}
+
+// More than 16 wanters: the first 16 in sorted order and the full count, so a
+// change past 16 still shows.
+func TestOutputWantedByCapped(t *testing.T) {
+	out := &scripted{}
+	comp := compileWith(t, "[fact.ac]\ntype = \"bool\"\ncommand = \"true\"\n", out)
+	sim := whilsttest.New(comp, []plugin.Output{out}, whilsttest.DefaultStart())
+	var names []string
+	for _, n := range []string{"w9", "w1", "w5", "w2", "w3", "w4", "w6", "w7", "w8", "wa", "wb", "wc", "wd", "we", "wf", "wg", "wh", "wi"} {
+		names = append(names, n)
+	}
+	out.items = []plugin.Item{{Key: "k", Held: true, WantedBy: names}}
+	must(t, sim.Advance(0))
+	sim.Events()
+	l := level(t, sim, engine.KindOutputHeld, "script:k")
+	by, _ := l.Detail["wanted_by"].([]string)
+	if len(by) != 16 || by[0] != "w1" || l.Detail["wanted_by_count"] != 18 {
+		t.Fatalf("detail %+v", l.Detail)
+	}
+	// The slice in the level is not the output's.
+	by[0] = "zzz"
+	if names[0] == "zzz" || level(t, sim, engine.KindOutputHeld, "script:k").Detail["wanted_by"].([]string)[0] != "w1" {
+		t.Error("aliased")
+	}
+	out.items = []plugin.Item{{Key: "k", Held: true, WantedBy: append(slices.Clone(names), "wz")}}
+	must(t, sim.Advance(0))
+	wantTexts(t, "a 19th wanter", sim.Events(), "output.held:script:k=held>held")
+}
+
+// A key an output reports twice counts once: the first item wins.
+func TestOutputDuplicateKeyFirstWins(t *testing.T) {
+	out := &scripted{items: []plugin.Item{{Key: "k", Held: true}, {Key: "k", Err: "x"}}}
+	comp := compileWith(t, "[fact.ac]\ntype = \"bool\"\ncommand = \"true\"\n", out)
+	sim := whilsttest.New(comp, []plugin.Output{out}, whilsttest.DefaultStart())
+	if l := level(t, sim, engine.KindOutputHeld, "script:k"); l.State != "held" {
+		t.Errorf("level %+v", l)
+	}
+	if l := level(t, sim, engine.KindOutputHealth, "script:k"); l.State != "ok" {
+		t.Errorf("level %+v", l)
 	}
 }
 
@@ -331,7 +377,7 @@ func TestTempReaddedSameName(t *testing.T) {
 func TestTempReleasedThenReload(t *testing.T) {
 	comp, outs := compile(t, outCfg)
 	sim := whilsttest.New(comp, outs, time.Now().Round(0))
-	ensure(t, sim, "x", time.Time{})
+	ensureID := ensure(t, sim, "x", time.Time{})
 	must(t, sim.Advance(0))
 	sim.Events()
 	sim.Engine().Release("x")
@@ -341,7 +387,12 @@ func TestTempReleasedThenReload(t *testing.T) {
 	if e := endedOf(evs); len(e) != 1 || e[0].Detail["reason"] != "released" {
 		t.Errorf("ended %v", texts(evs))
 	}
-	if !strings.HasPrefix(texts(evs)[0], "temp.ended") {
-		t.Errorf("order %v", texts(evs))
+	want := []string{"temp.ended:ensure:x#" + ensureID, "engine.reloaded:"}
+	if got := texts(evs); len(got) < 3 || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("order %v", got)
+	}
+	got := texts(only(evs, engine.KindRuleMatch))
+	if len(got) < 2 || got[0] != "rule.match:ensure:x#"+ensureID+"=matched>unmatched" || got[1] != "rule.match:ensure:x#"+ensureID+"=unmatched>removed" {
+		t.Errorf("rule.match events %v", got)
 	}
 }

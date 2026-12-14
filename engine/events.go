@@ -29,13 +29,14 @@ import (
 // strings, numbers, bools, lists of strings or (for labels) maps of strings.
 //
 // A track that appears reports its first state with Prev empty. A track that
-// disappears (a rule or fact removed by a reload, a temporary rule dropped)
-// reports State "removed" with Detail "removed" set to true, so a value that
-// happens to read "removed" is not mistaken for it. rule.match and
-// rule.phase and output.held first report their resting state (unmatched, off,
-// released) if they are not at rest. A change of Detail alone is reported with State equal to
-// Prev; for health kinds such changes are reported at most once a minute per
-// track, and a change held back is reported when the minute is up.
+// disappears (a rule or fact removed by a reload, a temporary rule dropped, an
+// output item no longer listed) reports State "removed" with Detail "removed"
+// set to true, so a value that happens to read "removed" is not mistaken for
+// it. rule.match, rule.phase and output.held first report their resting state
+// (unmatched, off, released) if they are not at rest. A change of Detail alone
+// is reported with State equal to Prev; for health kinds such changes are
+// reported at most once a minute per track, and a change held back is
+// reported when the minute is up.
 type Event struct {
 	Kind  string
 	Name  string
@@ -165,11 +166,13 @@ type detail struct {
 	trans []string
 	// wantedBy is the rules that want an output item, sorted.
 	wantedBy []string
+	// wantedN is the full count when wantedBy was cut at maxDetailList, else 0.
+	wantedN int
 }
 
 func (d detail) equal(o detail) bool {
 	return d.err == o.err && d.until.Equal(o.until) && d.typ == o.typ && d.via == o.via && slices.Equal(d.trans, o.trans) &&
-		slices.Equal(d.wantedBy, o.wantedBy)
+		slices.Equal(d.wantedBy, o.wantedBy) && d.wantedN == o.wantedN
 }
 
 func (d detail) toMap() map[string]any {
@@ -194,6 +197,9 @@ func (d detail) toMap() map[string]any {
 	}
 	if d.wantedBy != nil {
 		m["wanted_by"] = slices.Clone(d.wantedBy)
+	}
+	if d.wantedN > 0 {
+		m["wanted_by_count"] = d.wantedN
 	}
 	return m
 }
@@ -489,12 +495,10 @@ func (e *Engine) build(buf []level) []level {
 		switch k {
 		case kOutputHeld, kOutputHealth:
 			if k == kOutputHeld {
-				items = e.outputItems(items[:0])
+				items = e.outputItems()
 			}
 			for _, it := range items {
-				if l, ok := outputLevel(k, it); ok {
-					out = append(out, l)
-				}
+				out = append(out, outputLevel(k, it))
 			}
 		case kRuleMatch, kRulePhase, kRuleHealth:
 			for _, r := range o.rules {
@@ -519,42 +523,70 @@ func (e *Engine) build(buf []level) []level {
 	return out
 }
 
+// outKey identifies an output item, to reuse its OUTPUT:KEY name.
+type outKey struct{ out, key string }
+
 // outputItems returns one level per output item, named OUTPUT:KEY, sorted by
-// name. The level carries the item's state as held, and outputLevel derives
-// each kind's track from it. A key an output reports twice counts once.
-func (e *Engine) outputItems(buf []level) []level {
+// name, in the engine's reused buffer. The level carries the item's state as
+// held, and outputLevel derives each kind's track from it. When an output
+// reports a key twice, the first item in its Status order counts and the rest
+// are dropped.
+func (e *Engine) outputItems() []level {
+	buf := e.itemBuf[:0]
+	if e.itemNames == nil {
+		e.itemNames, e.itemNamesOld = map[outKey]string{}, map[outKey]string{}
+	}
+	names := e.itemNames
 	for _, o := range e.outputs {
+		oname := o.Name()
 		for _, it := range o.Status() {
-			l := level{name: o.Name() + ":" + it.Key, state: "released"}
+			k := outKey{oname, it.Key}
+			name, ok := e.itemNamesOld[k]
+			if !ok {
+				name = oname + ":" + it.Key
+			}
+			names[k] = name
+			l := level{name: name, state: "released"}
 			if it.Held {
 				l.state = "held"
 			}
-			if len(it.WantedBy) > 0 {
-				w := slices.Clone(it.WantedBy)
-				slices.Sort(w)
-				l.d.wantedBy = w[:min(len(w), maxDetailList)]
+			if w := it.WantedBy; len(w) > 0 {
+				if !slices.IsSorted(w) {
+					w = slices.Clone(w)
+					slices.Sort(w)
+				}
+				if len(w) > maxDetailList {
+					l.d.wantedN = len(w)
+					w = w[:maxDetailList]
+				}
+				// Never keep the output's own slice.
+				l.d.wantedBy = slices.Clone(w)
 			}
 			l.d.err = it.Err
 			buf = append(buf, l)
 		}
 	}
+	clear(e.itemNamesOld)
+	e.itemNames, e.itemNamesOld = e.itemNamesOld, names
 	slices.SortStableFunc(buf, func(a, b level) int { return strings.Compare(a.name, b.name) })
-	return slices.CompactFunc(buf, func(a, b level) bool { return a.name == b.name })
+	buf = slices.CompactFunc(buf, func(a, b level) bool { return a.name == b.name })
+	e.itemBuf = buf
+	return buf
 }
 
 // outputLevel is the track of kind k for an output item.
-func outputLevel(k kind, it level) (level, bool) {
+func outputLevel(k kind, it level) level {
 	l := level{kind: k, name: it.name}
 	switch k {
 	case kOutputHeld:
-		l.state, l.d.wantedBy = it.state, it.d.wantedBy
+		l.state, l.d.wantedBy, l.d.wantedN = it.state, it.d.wantedBy, it.d.wantedN
 	case kOutputHealth:
 		l.state = "ok"
 		if it.d.err != "" {
 			l.state, l.d.err = "error", it.d.err
 		}
 	}
-	return l, true
+	return l
 }
 
 func ruleHealth(r *rule) (state, err string) {

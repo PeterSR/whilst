@@ -169,9 +169,13 @@ type Engine struct {
 	// levels is the last projection (see projectEvents), sorted; spare is a
 	// buffer for the next one. baselined is set once the first projection
 	// was taken; events are reported only from then on.
-	levels    []level
-	spare     []level
-	baselined bool
+	levels []level
+	spare  []level
+	// itemBuf and the two itemNames maps are reused by each projection of
+	// output items (see outputItems).
+	itemBuf                 []level
+	itemNames, itemNamesOld map[outKey]string
+	baselined               bool
 	// flips counts rules' changes of Matched since the last projection.
 	flips map[flipKey]*flip
 	// pass is the pass of the evaluation in progress, from 1; 0 outside

@@ -127,8 +127,10 @@ type Item struct {
 // Output is one output type, named by the rule key that configures it.
 type Output interface {
 	// Name is the rule key, such as "lock". It must be unique among the
-	// outputs and must not be a key that rules use themselves (see
-	// config.RuleKeys) or contain a colon; engine.Compile rejects such outputs. It may be called from any goroutine.
+	// outputs, must not be a key that rules use themselves (see
+	// config.RuleKeys) and must not contain a colon, because the event log
+	// names an item OUTPUT:KEY. engine.Compile rejects such names among the
+	// outputs it is given. It may be called from any goroutine.
 	Name() string
 	// Parse validates a rule's value for this output. It is called on the
 	// goroutine that runs engine.Compile, on the goroutine that calls

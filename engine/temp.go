@@ -36,6 +36,17 @@ func (t *temp) finished(at time.Time) bool {
 	return t.gone || (!t.Until.IsZero() && !at.Before(t.Until))
 }
 
+// hasTemp reports whether t belongs to a rule in e.temps. A reload replaces the
+// rule but keeps its temp.
+func (e *Engine) hasTemp(t *temp) bool {
+	for _, r := range e.temps {
+		if r.Temp == t {
+			return true
+		}
+	}
+	return false
+}
+
 // endTemp reports temp.ended for r at time t, at most once per temporary
 // rule: Release, the Lifetimes callback and Evaluate (expiry) all call it, and
 // a rule can be released after it expired, or its caller can exit after
@@ -118,6 +129,9 @@ func (e *Engine) Ensure(spec TempSpec, sender string) (string, error) {
 		tmp.Owner = sender
 		cancel, err := e.deps.Lifetimes.Watch(sender, func() {
 			e.post(func() {
+				if !e.hasTemp(tmp) {
+					return // Ensure failed after Watch, or the rule is gone
+				}
 				if !tmp.gone {
 					slog.Info("caller exited; dropping temporary rule", "rule", r.Def.Name)
 					tmp.gone = true
@@ -132,6 +146,9 @@ func (e *Engine) Ensure(spec TempSpec, sender string) (string, error) {
 		}
 		tmp.unwatch = cancel
 		if !e.deps.Lifetimes.Alive(sender) {
+			// Nobody gets this id: a gone callback already posted must
+			// report nothing (it also finds the rule absent from e.temps).
+			tmp.gone, tmp.ended = true, true
 			cancel()
 			return "", fmt.Errorf("caller already exited")
 		}
@@ -232,7 +249,9 @@ func (e *Engine) dropFinishedTemps(t time.Time) {
 	kept := e.temps[:0]
 	for _, r := range e.temps {
 		if r.Temp.finished(t) && !r.Matched {
-			e.endTemp(r, "expired", t) // no-op unless Evaluate's loop did not see it
+			// Defensive: Evaluate's loop has already reported an expiry, and
+			// Release and the Lifetimes callback their own reasons.
+			e.endTemp(r, "expired", t)
 			if r.Temp.unwatch != nil {
 				r.Temp.unwatch()
 			}

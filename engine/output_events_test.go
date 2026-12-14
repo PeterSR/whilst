@@ -196,3 +196,109 @@ func TestCompileRejectsColonInOutputName(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// racyLifetimes reports the caller as gone right after Watch, as when it
+// exits between Watch and Alive.
+type racyLifetimes struct{ gone func() }
+
+func (l *racyLifetimes) Watch(_ string, gone func()) (func(), error) {
+	l.gone = gone
+	return func() {}, nil
+}
+func (l *racyLifetimes) Alive(string) bool { return false }
+
+// An attached Ensure whose caller exits between Watch and Alive fails; the
+// gone callback that was already posted reports nothing for the id nobody got.
+func TestEnsureAttachRaceReportsNothing(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	lt := &racyLifetimes{}
+	h.e.deps.Lifetimes = lt
+	log := recordEvents(h)
+	stop := runEngine(t, h)
+	defer stop()
+	waitFor(t, h, "engine.started", func() bool { return len(log.all()) > 0 })
+	h.e.Do(func() {
+		_, err := h.e.Ensure(TempSpec{Name: "z", Attach: true, Outputs: map[string]any{"inhibit": []any{"idle"}}}, "c")
+		if err == nil {
+			t.Error("Ensure succeeded")
+		}
+	})
+	lt.gone()
+	for range 3 {
+		h.e.Do(func() {})
+	}
+	for _, ev := range log.all() {
+		if ev.Kind == KindTempEnded || ev.Kind == KindTempAdded {
+			t.Errorf("unexpected %+v", ev)
+		}
+	}
+	var reasons int
+	h.e.Do(func() { reasons = len(h.e.reasons) })
+	if reasons != 0 {
+		t.Errorf("reasons added for a rule that does not exist: %d", reasons)
+	}
+}
+
+// A temporary rule kept across a Reload keeps its ended flag: releasing it
+// afterwards reports one temp.ended, and a second release none.
+func TestTempEndedOnceAcrossReload(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	log := recordEvents(h)
+	stop := runEngine(t, h)
+	defer stop()
+	var id string
+	h.e.Do(func() {
+		var err error
+		id, err = h.e.Ensure(TempSpec{Name: "k", Outputs: map[string]any{"inhibit": []any{"idle"}}}, "")
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	waitFor(t, h, "held", func() bool { return has(log.all(), KindOutputHeld, "inhibit:idle", "held") })
+	next, err := parseConfig(runConfig + "\n[fact.extra]\nstate = [\"x\"]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	comp, err := Compile(next, h.e.Outputs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.e.Do(func() { h.e.Reload(comp) })
+	h.e.Do(func() { h.e.Release(id) })
+	h.e.Do(func() { h.e.Release(id) })
+	waitFor(t, h, "removed", func() bool { return has(log.all(), KindRuleMatch, "ensure:k", "removed") })
+	if n := len(ofKind(log.all(), KindTempEnded)); n != 1 {
+		t.Errorf("%d temp.ended", n)
+	}
+}
+
+// A temporary rule whose condition stops compiling after a Reload keeps its
+// state until it expires; it then reports one temp.ended, reason expired.
+func TestTempExpiresAfterFailedRecompile(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	log := recordEvents(h)
+	stop := runEngine(t, h)
+	defer stop()
+	h.e.Do(func() {
+		_, err := h.e.Ensure(TempSpec{Name: "f", While: "ac", Until: now().Add(300 * time.Millisecond),
+			Outputs: map[string]any{"inhibit": []any{"idle"}}}, "")
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	waitFor(t, h, "added", func() bool { return len(ofKind(log.all(), KindTempAdded)) == 1 })
+	next, err := parseConfig("[fact.other]\nstate = [\"x\"]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	comp, err := Compile(next, h.e.Outputs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.e.Do(func() { h.e.Reload(comp) })
+	waitFor(t, h, "removed", func() bool { return has(log.all(), KindRuleMatch, "ensure:f", "removed") })
+	ended := ofKind(log.all(), KindTempEnded)
+	if len(ended) != 1 || ended[0].Detail["reason"] != "expired" {
+		t.Errorf("temp.ended %+v", ended)
+	}
+}

@@ -146,7 +146,7 @@ In tests, `(*whilsttest.Sim).Apply(...plugin.Update) error` feeds source updates
 | `fact.value` | the value: a string as is, anything else as compact JSON (Detail `type`); for `state` facts and facts with `log_changes = true` |
 | `fact.quality` | `none`, `guess`, `known` |
 | `fact.health` | `ok`, `waiting` (an import or source not reported yet at start), `error` (Detail `error`) |
-| `output.held` | `held`, `released` (Detail `wanted_by`, the rules that want the item); one track per output item, named `OUTPUT:KEY` as in `inhibit:sleep` or `units:system:foo.service` |
+| `output.held` | `held`, `released` (Detail `wanted_by`: the rules that want the item, sorted, the first 16 only, with `wanted_by_count` giving the full count when there are more); if an output reports a key twice, the first item in its `Status` order counts; one track per output item, named `OUTPUT:KEY` as in `inhibit:sleep` or `units:system:foo.service` |
 | `output.health` | `ok`, `error` (Detail `error`, the item's error); named `OUTPUT:KEY`, and like the other health kinds a change of the text alone is reported at most once a minute |
 | `engine.config` | `ok`, `error` (Detail `error`) |
 
