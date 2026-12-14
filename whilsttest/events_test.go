@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/PeterSR/whilst/engine"
+	"github.com/PeterSR/whilst/internal/enginehook"
 	"github.com/PeterSR/whilst/plugin"
 	"github.com/PeterSR/whilst/whilsttest"
 )
@@ -236,6 +237,14 @@ func TestReloadCarriesRuleHealth(t *testing.T) {
 	// Right after the reload, before any evaluation, the state is carried.
 	same, _ := compile(t, src("n / d > 1", "n > 10", "n > 5"))
 	sim.Engine().Reload(same)
+	// Project before any evaluation, as Run does after a reload, or in a
+	// batch: carried health must not read as unknown.
+	enginehook.Project(sim.Engine(), sim.Now())
+	for _, e := range sim.Events() {
+		if engine.LevelKind(e.Kind) && (e.Name == "div" || e.Name == "h") {
+			t.Errorf("level of a rule with carried state moved right after the reload: %+v", e)
+		}
+	}
 	after := rules()
 	if after["div"].Error != before["div"].Error || !after["h"].Holding {
 		t.Errorf("not carried: %+v", after)

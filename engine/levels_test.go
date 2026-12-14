@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/PeterSR/whilst/plugin"
 )
 
 // These tests drive the engine through Run and Do, as an application does,
@@ -128,17 +130,28 @@ func TestRunEventsStartAndStop(t *testing.T) {
 	h.set("ac", true)
 	h = newHarness(t, runConfig, path)
 	log := recordEvents(h)
-	stop := runEngine(t, h)
+	// The baseline as engine.started reports it, before any evaluation:
+	// OnEvent runs on the engine goroutine.
 	var baseline []Level
+	add := h.e.deps.OnEvent
+	h.e.deps.OnEvent = func(ev Event) {
+		if ev.Kind == KindEngineStarted {
+			baseline = h.e.Levels()
+		}
+		add(ev)
+	}
+	stop := runEngine(t, h)
 	waitFor(t, h, "engine.started", func() bool { return len(log.all()) > 0 })
 	evs := log.all()
 	if evs[0].Kind != KindEngineStarted || evs[0].Detail["restored"] != true || len(evs) != 1 {
 		t.Fatalf("start events %+v", evs)
 	}
-	h.e.Do(func() { baseline = h.e.Levels() })
+	// A restored rule is matched in the baseline, but until its first
+	// evaluation (after settle) its phase and health are unknown.
+	want := map[string]string{KindRuleMatch: "matched", KindRulePhase: "unknown", KindRuleHealth: "unknown"}
 	for _, l := range baseline {
-		if l.Kind == KindRuleMatch && l.State != "matched" {
-			t.Errorf("restored rule in the baseline: %+v", l)
+		if l.Name == "r" && want[l.Kind] != "" && l.State != want[l.Kind] {
+			t.Errorf("restored rule in the baseline: %+v, want state %s", l, want[l.Kind])
 		}
 	}
 	h.e.Do(func() { h.e.Apply(sourceUpdate("ac", false), now()) })
@@ -150,7 +163,7 @@ func TestRunEventsStartAndStop(t *testing.T) {
 	checkRebuild(t, h, baseline, log)
 	// The source fails: shutdown's last projection reports it.
 	h.e.Do(func() {
-		h.e.facts["ac"].Err = "late error"
+		h.e.Apply(plugin.Update{Fact: "ac", Err: errors.New("late error")}, now())
 	})
 	stop()
 	evs = log.all()
@@ -272,5 +285,117 @@ func TestRunEventsDroppedTemps(t *testing.T) {
 	d := log.all()[0].Detail
 	if names, _ := d["dropped_temps"].([]string); !slices.Equal(names, []string{"ensure:soon"}) {
 		t.Errorf("detail %v", d)
+	}
+}
+
+// While a batch is open, a held back health text that is due must not wake
+// the loop again and again: nothing is projected during the batch, so the
+// wake could not clear.
+func TestRunBatchDoesNotSpinOnDueHeldText(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	recordEvents(h)
+	stop := runEngine(t, h)
+	defer stop()
+	end := h.e.Batch()
+	defer end()
+	var before int
+	h.e.Do(func() {
+		h.e.levelWake = now().Add(-time.Second)
+		before = h.e.iterations
+	})
+	time.Sleep(150 * time.Millisecond)
+	var after int
+	h.e.Do(func() { after = h.e.iterations })
+	if n := after - before; n > 10 {
+		t.Errorf("%d loop iterations in 150 ms with a batch open", n)
+	}
+}
+
+// Without OnEvent Run does not project, and Levels projects on the call.
+func TestLevelsWithoutOnEventAreFresh(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	stop := runEngine(t, h)
+	defer stop()
+	h.e.Do(func() {
+		if h.e.baselined || len(h.e.levels) != 0 {
+			t.Errorf("projected without OnEvent: baselined=%v, %d levels", h.e.baselined, len(h.e.levels))
+		}
+		h.e.Apply(sourceUpdate("ac", true), now())
+		h.e.settled = true
+		h.e.Evaluate(now())
+		found := false
+		for _, l := range h.e.Levels() {
+			if l.Kind == KindRuleMatch && l.Name == "r" {
+				found = true
+				if l.State != "matched" {
+					t.Errorf("stale level %+v", l)
+				}
+			}
+		}
+		if !found {
+			t.Error("no levels")
+		}
+	})
+}
+
+// The projection comes out in the order of cmpLevel, and the cached order
+// follows temporary rules and reloads.
+func TestProjectionOrder(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	sorted := func(when string) {
+		t.Helper()
+		ls := h.e.build(nil)
+		if !slices.IsSortedFunc(ls, cmpLevel) {
+			t.Errorf("%s: projection not in order", when)
+		}
+	}
+	count := func(name string) int {
+		n := 0
+		for _, l := range h.e.build(nil) {
+			if l.name == name {
+				n++
+			}
+		}
+		return n
+	}
+	sorted("start")
+	spec := func(n string) TempSpec {
+		return TempSpec{Name: n, While: "ac", Outputs: map[string]any{"inhibit": []any{"idle"}}}
+	}
+	for _, n := range []string{"z", "a", "m"} {
+		if _, _, _, err := h.e.EnsureNow(spec(n), ""); err != nil {
+			t.Fatal(err)
+		}
+		sorted("ensure " + n)
+	}
+	if count("ensure:a") != 3 || count("ensure:z") != 3 {
+		t.Errorf("temps missing from the projection")
+	}
+	h.reload(runConfig + "\n[fact.extra]\nstate = [\"x\"]\n")
+	sorted("reload")
+	if count("extra") != 3 || count("ensure:m") != 3 {
+		t.Errorf("reload not in the projection")
+	}
+}
+
+// A temporary rule that no longer compiles after a reload keeps its state,
+// but not a stale wait: its error is no longer about a fact still to be read.
+func TestReloadUncompilableTempClearsWaiting(t *testing.T) {
+	h := newHarness(t, runConfig, "")
+	if _, _, _, err := h.e.EnsureNow(TempSpec{Name: "t", While: "ac", Outputs: map[string]any{"inhibit": []any{"idle"}}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.e.temps) != 1 || !h.e.temps[0].Waiting {
+		t.Fatalf("setup: the temp is not waiting for ac: %+v", h.e.temps)
+	}
+	h.reload("[fact.other]\ntype = \"bool\"\ncommand = \"true\"\n")
+	r := h.e.temps[0]
+	if r.Waiting || r.Err == "" {
+		t.Errorf("Waiting %v, Err %q", r.Waiting, r.Err)
+	}
+	for _, l := range h.e.Levels() {
+		if l.Kind == KindRuleHealth && l.Name == "ensure:t" && l.State != "error" {
+			t.Errorf("health %+v", l)
+		}
 	}
 }

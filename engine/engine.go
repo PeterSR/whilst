@@ -14,7 +14,7 @@
 //
 // These must run on the engine goroutine, so from any other goroutine wrap
 // them in Do: Ensure, EnsureNow, Release, Snapshot, Exports, Levels, Reload,
-// SetConfigError, RefreshAll, Apply, Evaluate and Project. Restore runs
+// SetConfigError, RefreshAll, Apply and Evaluate. Restore runs
 // before Run, on the goroutine that will call Run (or one that starts it).
 // New, Compile and Outputs need no engine goroutine: Compile reads only its
 // arguments, so a new config can be loaded and compiled anywhere and then
@@ -92,7 +92,7 @@ type Deps struct {
 	// not block or call Do.
 	OnOccurrence func(Exported)
 	// OnEvent receives every event (see Event): level changes found by
-	// Project, which Run calls at the end of each loop iteration, and edges
+	// a projection, which Run calls at the end of each loop iteration, and edges
 	// as they happen. Run reports engine.started after its first
 	// projection, the baseline, and engine.stopping as it returns. OnRule
 	// is unaffected. It runs on the engine goroutine and must not block or
@@ -162,7 +162,11 @@ type Engine struct {
 	// transitions in one evaluation, so another evaluation is scheduled.
 	machineStuck bool
 
-	// levels is the last projection (see Project), sorted; spare is a
+	// iterations counts turns of the Run loop (for tests).
+	iterations int
+	// order caches the order tracks are projected in.
+	order projOrder
+	// levels is the last projection (see projectEvents), sorted; spare is a
 	// buffer for the next one. baselined is set once the first projection
 	// was taken; events are reported only from then on.
 	levels    []level
@@ -176,8 +180,9 @@ type Engine struct {
 	// levelWake is when a change of Detail held back by the rate limit is
 	// due to be reported, or zero.
 	levelWake time.Time
-	// restored is set when Restore read a state file; droppedTemps names
-	// the temporary rules it could not restore.
+	// restored is set when Restore read a state file. It does not mean rule
+	// state was applied: another boot's file is read without applying it.
+	// droppedTemps names the temporary rules it could not restore.
 	restored     bool
 	droppedTemps []string
 }
@@ -321,6 +326,7 @@ func now() time.Time { return time.Now().Round(0) }
 // match state by name.
 func (e *Engine) install(comp *Compiled, oldFacts map[string]*fact, oldRules []*rule) {
 	e.comp = comp
+	e.invalidateOrder()
 	e.facts = map[string]*fact{}
 	for name, d := range comp.Facts {
 		f := &fact{Def: d}
@@ -543,9 +549,12 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.reconcile()
 	// The baseline: what Restore and the first reconcile did is not
 	// reported.
-	e.Project(now())
+	e.projectEvents(now())
 	timer := time.NewTimer(time.Until(e.settleBy))
 	defer timer.Stop()
+	// levelOnly is set when the timer was set for a held back level text
+	// alone.
+	levelOnly := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -554,8 +563,13 @@ func (e *Engine) Run(ctx context.Context) error {
 		case fn := <-e.ch:
 			fn()
 		case <-timer.C:
-			e.dirty = true
+			// A wake for a held back level text needs no evaluation.
+			if !levelOnly {
+				e.dirty = true
+			}
 		}
+		levelOnly = false
+		e.iterations++
 	drain:
 		for {
 			select {
@@ -587,7 +601,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			// Every iteration, dirty or not: a change nothing marks dirty
 			// (a config error, a source recovering with the same value) is
 			// still seen. An open batch is reported once it ends.
-			e.Project(t)
+			e.projectEvents(t)
 		}
 		wake := e.nextWake
 		switch {
@@ -602,10 +616,12 @@ func (e *Engine) Run(ctx context.Context) error {
 		if len(e.waiting) > 0 && e.settleBy.After(t) && (wake.IsZero() || e.settleBy.Before(wake)) {
 			wake = e.settleBy
 		}
-		if lw := e.levelWake; !lw.IsZero() && (wake.IsZero() || lw.Before(wake)) {
+		// Not while a batch is open: nothing is projected then, so the wake
+		// would not clear and the timer would fire again at once.
+		if lw := e.levelWake; batchEnd.IsZero() && !lw.IsZero() && (wake.IsZero() || lw.Before(wake)) {
 			// A held back change of a level's Detail falls due; it is
 			// reported even if nothing else happens.
-			wake = lw
+			wake, levelOnly = lw, true
 			if limit := t.Add(textEvery); lw.After(limit) {
 				wake = limit // the clock stepped back
 			}
@@ -742,7 +758,7 @@ func (e *Engine) shutdown() {
 	// The last projection, even while a batch is open: shutdown neither
 	// drains nor evaluates.
 	t := now()
-	e.Project(t)
+	e.projectEvents(t)
 	e.emitEdge(KindEngineStopping, "", "", "", "", "", nil, t)
 }
 

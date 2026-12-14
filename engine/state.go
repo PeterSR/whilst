@@ -217,6 +217,7 @@ func (e *Engine) restoreTemps(temps []tempState) {
 		r.Matched = ts.Matched
 		e.temps = append(e.temps, r)
 	}
+	e.invalidateOrder()
 }
 
 // dropTemp notes a temporary rule Restore did not restore, for
@@ -348,6 +349,7 @@ func (e *Engine) Reload(comp *Compiled) {
 			// evaluated and keeps its current state until released.
 			slog.Warn("temporary rule does not compile against the new config; keeping its current state", "rule", r.Def.Name, "error", err)
 			r.Err = err.Error()
+			r.Waiting = false // a stale wait must not read as a wait for a fact
 			e.temps = append(e.temps, r)
 			continue
 		}
@@ -357,6 +359,7 @@ func (e *Engine) Reload(comp *Compiled) {
 		nr.carryHealth(r)
 		e.temps = append(e.temps, nr)
 	}
+	e.invalidateOrder()
 	// Rules that matched and are gone from the new config get their exit
 	// actions, as if they had stopped matching.
 	kept := map[string]bool{}

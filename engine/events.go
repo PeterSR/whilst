@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/PeterSR/whilst/config"
+	"github.com/PeterSR/whilst/internal/enginehook"
 	"github.com/PeterSR/whilst/plugin"
 	"github.com/PeterSR/whilst/value"
 )
@@ -284,23 +285,26 @@ func matchState(m bool) string {
 	return "unmatched"
 }
 
-// Project compares the engine's state with the last projection and reports
-// each difference to Deps.OnEvent, at time t. Run calls it at the end of
-// every loop iteration (except while a Batch is open) and once more as it
-// stops; an application that drives the engine itself, as package whilsttest
-// does, calls it after each group of changes and evaluation. The first call
-// takes the baseline: it reports nothing but engine.started. It must run on
-// the engine goroutine.
-func (e *Engine) Project(t time.Time) {
+// projectEvents compares the engine's state with the last projection and
+// reports each difference to Deps.OnEvent, at time t. Run calls it at the end
+// of every loop iteration (except while a Batch is open) and once more as it
+// stops; package whilsttest, which drives the engine itself, calls it through
+// internal/enginehook after each group of changes and evaluation. Without
+// Deps.OnEvent it does nothing. The first call takes the baseline: it reports
+// nothing but engine.started. It must run on the engine goroutine.
+func (e *Engine) projectEvents(t time.Time) {
+	if e.deps.OnEvent == nil {
+		return
+	}
 	if !e.baselined {
-		e.levels = e.project(nil)
+		e.levels = e.build(nil)
 		for i := range e.levels {
 			e.levels[i].since = t
 		}
 		e.baselined = true
 		d := map[string]any{"restored": e.restored}
 		if len(e.droppedTemps) > 0 {
-			d["dropped_temps"] = e.droppedTemps
+			d["dropped_temps"] = slices.Clone(e.droppedTemps)
 		}
 		e.emitEdge(KindEngineStarted, "", "", "", "", "", d, t)
 		return
@@ -315,13 +319,19 @@ func (e *Engine) Project(t time.Time) {
 	e.diff(t)
 }
 
-// Levels returns every track's state as of the last projection (see
-// Project), so it agrees with the events reported so far. It must run on
-// the engine goroutine (in Do).
+// Levels returns every track's state. With Deps.OnEvent it is the state as of
+// the last projection, so it agrees with the events reported so far. Without
+// it nothing is projected as the engine runs, so Levels projects the current
+// state on each call, and Since is zero. It must run on the engine goroutine
+// (in Do).
 func (e *Engine) Levels() []Level {
-	out := make([]Level, len(e.levels))
-	for i := range e.levels {
-		l := &e.levels[i]
+	levels := e.levels
+	if e.deps.OnEvent == nil {
+		levels = e.build(nil)
+	}
+	out := make([]Level, len(levels))
+	for i := range levels {
+		l := &levels[i]
 		out[i] = Level{Kind: kindNames[l.kind], Name: l.name, ID: l.id, State: l.state, Since: l.since, Detail: l.d.toMap()}
 	}
 	return out
@@ -331,7 +341,7 @@ func (e *Engine) Levels() []Level {
 // projection and keeps it.
 func (e *Engine) diff(t time.Time) {
 	old := e.levels
-	cur := e.project(e.spare)
+	cur := e.build(e.spare)
 	e.levelWake = time.Time{}
 	i, j := 0, 0
 	for i < len(old) || j < len(cur) {
@@ -398,102 +408,177 @@ func (e *Engine) emitLevel(l *level, state, prev string, d detail, t time.Time) 
 	e.emit(Event{Kind: kindNames[l.kind], Name: l.name, ID: l.id, State: state, Prev: prev, At: t, Cause: l.cause(), Detail: d.toMap()})
 }
 
-// project appends every track of the engine's current state to buf, sorted.
-func (e *Engine) project(buf []level) []level {
-	out := buf[:0]
-	for _, r := range e.temps {
-		out = e.projectRule(out, r)
+// projOrder is the order tracks are projected in: rules and temporary rules
+// together by name then id, and facts by name. It is cached, and rebuilt
+// after a change of the rules, temporary rules or facts (see
+// invalidateOrder).
+type projOrder struct {
+	valid bool
+	rules []*rule
+	facts []namedFact
+}
+
+type namedFact struct {
+	name string
+	f    *fact
+}
+
+// invalidateOrder is called wherever e.rules, e.temps or e.facts change.
+func (e *Engine) invalidateOrder() { e.order.valid = false }
+
+func (e *Engine) projectionOrder() *projOrder {
+	o := &e.order
+	if o.valid {
+		return o
 	}
-	for _, r := range e.rules {
-		out = e.projectRule(out, r)
-	}
+	o.rules = append(o.rules[:0], e.rules...)
+	o.rules = append(o.rules, e.temps...)
+	slices.SortStableFunc(o.rules, func(a, b *rule) int {
+		if c := strings.Compare(a.Def.Name, b.Def.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(ruleID(a), ruleID(b))
+	})
+	o.facts = o.facts[:0]
 	for name, f := range e.facts {
-		out = e.projectFact(out, name, f)
+		o.facts = append(o.facts, namedFact{name, f})
 	}
-	cfg := level{kind: kEngineConfig, state: "ok"}
-	if e.configError != "" {
-		cfg.state, cfg.d.err = "error", e.configError
+	slices.SortFunc(o.facts, func(a, b namedFact) int { return strings.Compare(a.name, b.name) })
+	o.valid = true
+	return o
+}
+
+func ruleID(r *rule) string {
+	if r.Temp != nil {
+		return r.Temp.ID
 	}
-	out = append(out, cfg)
-	slices.SortFunc(out, cmpLevel)
+	return ""
+}
+
+// build appends every track of the engine's current state to buf, already in
+// the order of cmpLevel: kind by kind, and within a kind by name then id.
+func (e *Engine) build(buf []level) []level {
+	out := buf[:0]
+	o := e.projectionOrder()
+	for k := kRuleMatch; k <= kEngineConfig; k++ {
+		switch k {
+		case kRuleMatch, kRulePhase, kRuleHealth:
+			for _, r := range o.rules {
+				if l, ok := ruleLevel(k, r); ok {
+					out = append(out, l)
+				}
+			}
+		case kEngineConfig:
+			cfg := level{kind: kEngineConfig, state: "ok"}
+			if e.configError != "" {
+				cfg.state, cfg.d.err = "error", e.configError
+			}
+			out = append(out, cfg)
+		default:
+			for _, nf := range o.facts {
+				if l, ok := e.factLevel(k, nf.name, nf.f); ok {
+					out = append(out, l)
+				}
+			}
+		}
+	}
 	return out
 }
 
-func (e *Engine) projectRule(out []level, r *rule) []level {
-	id := ""
-	if r.Temp != nil {
-		id = r.Temp.ID
-	}
-	health := level{kind: kRuleHealth, name: r.Def.Name, id: id, rule: r}
+func ruleHealth(r *rule) (state, err string) {
 	switch {
 	case !r.evaluated:
-		health.state = "unknown"
+		return "unknown", ""
 	case r.Err == "":
-		health.state = "ok"
+		return "ok", ""
 	case r.Waiting:
-		health.state, health.d.err = "waiting", r.Err
-	default:
-		health.state, health.d.err = "error", r.Err
+		return "waiting", r.Err
 	}
-	if r.Def.On != "" {
-		// A rule with on never matches; its runs are rule.fired edges.
-		return append(out, health)
-	}
-	phase := level{kind: kRulePhase, name: r.Def.Name, id: id, rule: r}
-	switch {
-	case !r.Matched:
-		phase.state = "off"
-	case health.state != "ok":
-		// As in status, a linger is not known while the condition cannot
-		// be evaluated.
-		phase.state = "unknown"
-	case r.Holding:
-		phase.state = "holding"
-	case !r.lingerUntil().IsZero():
-		phase.state, phase.d.until = "lingering", r.lingerUntil()
-	default:
-		phase.state = "condition"
-	}
-	match := level{kind: kRuleMatch, name: r.Def.Name, id: id, state: matchState(r.Matched), rule: r}
-	return append(out, match, phase, health)
+	return "error", r.Err
 }
 
-func (e *Engine) projectFact(out []level, name string, f *fact) []level {
-	if f.Def.Kind == config.SrcStateMachine {
-		st := level{kind: kMachineState, name: name}
-		st.state, _ = f.Value.(string)
-		if f.viaReload {
-			st.d.via = "reload"
+// ruleLevel is rule r's track of kind k, if it has one.
+func ruleLevel(k kind, r *rule) (level, bool) {
+	l := level{kind: k, name: r.Def.Name, id: ruleID(r), rule: r}
+	hs, herr := ruleHealth(r)
+	// A rule with on never matches; its runs are rule.fired edges.
+	switch k {
+	case kRuleHealth:
+		l.state, l.d.err = hs, herr
+	case kRuleMatch:
+		if r.Def.On != "" {
+			return l, false
 		}
-		out = append(out, st, machineHealth(name, f))
-	} else if f.Def.Kind == config.SrcState || f.Def.LogChanges {
-		v := level{kind: kFactValue, name: name}
+		l.state = matchState(r.Matched)
+	case kRulePhase:
+		if r.Def.On != "" {
+			return l, false
+		}
+		switch {
+		case !r.Matched:
+			l.state = "off"
+		case hs != "ok":
+			// As in status, a linger is not known while the condition
+			// cannot be evaluated.
+			l.state = "unknown"
+		case r.Holding:
+			l.state = "holding"
+		case !r.lingerUntil().IsZero():
+			l.state, l.d.until = "lingering", r.lingerUntil()
+		default:
+			l.state = "condition"
+		}
+	}
+	return l, true
+}
+
+// factLevel is fact f's track of kind k, if it has one.
+func (e *Engine) factLevel(k kind, name string, f *fact) (level, bool) {
+	l := level{kind: k, name: name}
+	machine := f.Def.Kind == config.SrcStateMachine
+	switch k {
+	case kMachineState:
+		if !machine {
+			return l, false
+		}
+		l.state, _ = f.Value.(string)
+		if f.viaReload {
+			l.d.via = "reload"
+		}
+	case kMachineHealth:
+		if !machine {
+			return l, false
+		}
+		return machineHealth(name, f), true
+	case kFactValue:
+		if machine || !(f.Def.Kind == config.SrcState || f.Def.LogChanges) {
+			return l, false
+		}
 		if f.Has {
 			// A string "" and no value both read as ""; type tells them
 			// apart.
-			v.state, v.d.typ = valueState(f.Value), value.Kind(f.Value)
+			l.state, l.d.typ = valueState(f.Value), value.Kind(f.Value)
 		}
-		out = append(out, v)
+	case kFactQuality:
+		switch {
+		case !f.Has:
+			l.state = "none"
+		case f.Provisional:
+			l.state = "guess"
+		default:
+			l.state = "known"
+		}
+	case kFactHealth:
+		switch {
+		case f.Err != "":
+			l.state, l.d.err = "error", f.Err
+		case e.waiting[name]:
+			l.state = "waiting"
+		default:
+			l.state = "ok"
+		}
 	}
-	q := level{kind: kFactQuality, name: name}
-	switch {
-	case !f.Has:
-		q.state = "none"
-	case f.Provisional:
-		q.state = "guess"
-	default:
-		q.state = "known"
-	}
-	h := level{kind: kFactHealth, name: name}
-	switch {
-	case f.Err != "":
-		h.state, h.d.err = "error", f.Err
-	case e.waiting[name]:
-		h.state = "waiting"
-	default:
-		h.state = "ok"
-	}
-	return append(out, q, h)
+	return l, true
 }
 
 // machineHealth reads the transitions the machine evaluated in its latest
@@ -571,4 +656,8 @@ func (e *Engine) machineMoved(f *fact, tr *TransDef, from string, cause []plugin
 		d["labels"] = maps.Clone(tr.Labels)
 	}
 	e.emitEdge(KindMachineMoved, f.Def.Name, "", tr.To, from, causeText(cause), d, t)
+}
+
+func init() {
+	enginehook.Project = func(e any, t time.Time) { e.(*Engine).projectEvents(t) }
 }

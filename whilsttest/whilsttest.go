@@ -16,6 +16,10 @@
 // at the end of each loop iteration, and checks that the levels rebuilt from
 // the events reported so far equal the engine's Levels. A mismatch is a bug
 // in the engine and is returned as an error by the call that found it.
+//
+// A change of a health level's text that the engine holds back for a minute
+// (see engine.Event) is released by the Sim at the first evaluation after it
+// is due; unlike Run, the Sim does not wake for it.
 package whilsttest
 
 import (
@@ -27,6 +31,7 @@ import (
 
 	"github.com/PeterSR/whilst/config"
 	"github.com/PeterSR/whilst/engine"
+	"github.com/PeterSR/whilst/internal/enginehook"
 	"github.com/PeterSR/whilst/plugin"
 	"github.com/PeterSR/whilst/value"
 )
@@ -78,7 +83,7 @@ func New(comp *engine.Compiled, outputs []plugin.Output, start time.Time) *Sim {
 		OnEvent:   s.record,
 	})
 	// The baseline, as Run takes it when it starts.
-	s.e.Project(start)
+	enginehook.Project(s.e, start)
 	s.rebuilt = map[levelKey]engine.Level{}
 	for _, l := range s.e.Levels() {
 		s.rebuilt[levelKey{l.Kind, l.Name, l.ID}] = l
@@ -107,7 +112,7 @@ func (s *Sim) record(ev engine.Event) {
 // project ends an iteration as Run does: the engine reports the levels that
 // changed, and the levels rebuilt from the events must match its own.
 func (s *Sim) project() error {
-	s.e.Project(s.now)
+	enginehook.Project(s.e, s.now)
 	levels := s.e.Levels()
 	if len(levels) != len(s.rebuilt) {
 		return fmt.Errorf("at %s: %d levels rebuilt from events, the engine has %d", s.now, len(s.rebuilt), len(levels))
