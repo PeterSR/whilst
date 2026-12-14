@@ -43,6 +43,8 @@ type TransDef struct {
 	// Inputs holds every fact the condition depends on (see
 	// RuleDef.Inputs).
 	Inputs map[string]bool
+	// ID identifies the transition in events (see config.Transition.ID).
+	ID string
 }
 
 // leaves reports whether the transition can be taken from state.
@@ -104,13 +106,13 @@ func Compile(cfg *config.Config, outputs []plugin.Output) (*Compiled, error) {
 			d.Deps = slices.Clone(d.Prog.Facts)
 		}
 		for i, tr := range f.Transitions {
-			td := &TransDef{Transition: tr}
+			td := &TransDef{Transition: tr, ID: tr.ID(i)}
 			if tr.When != "" {
 				if td.When, err = env.Compile(tr.When, true); err != nil {
-					return nil, fmt.Errorf("%sfact %s: transition %d: when: %w", at(f.Origin), name, i+1, err)
+					return nil, fmt.Errorf("%sfact %s: %s: when: %w", at(f.Origin), name, tr.Label(i), err)
 				}
 				if td.When.Ticks {
-					c.Warnings = append(c.Warnings, fmt.Sprintf("fact %s: transition %d depends on the clock in a way whilst cannot schedule exactly; it is re-evaluated every %s", name, i+1, cfg.Tick))
+					c.Warnings = append(c.Warnings, fmt.Sprintf("fact %s: %s depends on the clock in a way whilst cannot schedule exactly; it is re-evaluated every %s", name, tr.Label(i), cfg.Tick))
 				}
 				for _, n := range td.When.Facts {
 					if n != name && !slices.Contains(d.Deps, n) {
@@ -307,7 +309,7 @@ func eventWarnings(c *Compiled) []string {
 		d := c.Facts[name]
 		check("fact "+name, d.Prog)
 		for i, tr := range d.Trans {
-			check(fmt.Sprintf("fact %s: transition %d", name, i+1), tr.When)
+			check(fmt.Sprintf("fact %s: %s", name, tr.Label(i)), tr.When)
 		}
 	}
 	for _, r := range c.Rules {

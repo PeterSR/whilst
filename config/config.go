@@ -84,6 +84,10 @@ type Fact struct {
 	// Event is set for a fact whose every arrival is an occurrence (see
 	// CONFIG.md), even when its value does not change.
 	Event bool
+	// LogChanges asks for the fact's value to be reported as an event level
+	// (see engine.Event). State facts always are; nothing in evaluation
+	// reads it.
+	LogChanges bool
 	// Metadata holds the fact's doc, annotations and labels.
 	Metadata
 
@@ -112,6 +116,9 @@ func (f *Fact) SourceKey() string {
 
 // Transition is one transition of a state machine fact.
 type Transition struct {
+	// Name is optional and unique within its machine. It is never blank
+	// and never starts with "#". Nothing in evaluation reads it.
+	Name string
 	// From lists the states it leaves; nil means any state but To.
 	From []string
 	To   string
@@ -124,6 +131,27 @@ type Transition struct {
 	Do []Action
 	// Metadata holds the transition's doc, annotations and labels.
 	Metadata
+}
+
+// ID identifies the transition at index i (from 0) of its machine in
+// events: its name, or "#" and its position from 1 when it has none. A
+// position shifts when the config is edited.
+func (t *Transition) ID(i int) string {
+	if t.Name != "" {
+		return t.Name
+	}
+	return fmt.Sprintf("#%d", i+1)
+}
+
+// Label names the transition at index i (from 0) in messages: by its name
+// when it has one, otherwise by its position from 1.
+func (t *Transition) Label(i int) string { return transitionLabel(t.Name, i) }
+
+func transitionLabel(name string, i int) string {
+	if name != "" {
+		return fmt.Sprintf("transition %q", name)
+	}
+	return fmt.Sprintf("transition %d", i+1)
 }
 
 // Rule is one [[rule]] table.
@@ -362,7 +390,7 @@ func (l *loader) doc(raw map[string]any, origin, dir string, top bool, depth int
 }
 
 // genericFactKeys are accepted by facts of every registered kind.
-var genericFactKeys = []string{"type", "initial", "transform", "debounce", "event", KeyDoc, KeyAnnotations, KeyLabels}
+var genericFactKeys = []string{"type", "initial", "transform", "debounce", "event", "log_changes", KeyDoc, KeyAnnotations, KeyLabels}
 
 func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 	if err := ident.Valid(name); err != nil {
@@ -385,7 +413,7 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 		return nil, fmt.Errorf("has more than one source (%s)", strings.Join(kinds, ", "))
 	}
 	kind := l.reg.factKind(f.Kind)
-	allowed := map[string]bool{f.Kind: true, "type": true, "initial": true, "debounce": true}
+	allowed := map[string]bool{f.Kind: true, "type": true, "initial": true, "debounce": true, "log_changes": true}
 	for _, k := range metadataKeys {
 		allowed[k] = true
 	}
@@ -416,6 +444,16 @@ func (l *loader) parseFact(name string, t map[string]any) (*Fact, error) {
 	var err error
 	if f.Metadata, err = parseMetadata(t); err != nil {
 		return nil, err
+	}
+	if v, ok := t["log_changes"]; ok {
+		b, ok := v.(bool)
+		switch {
+		case !ok:
+			return nil, fmt.Errorf("log_changes must be true or false")
+		case f.Kind == SrcState || f.Kind == SrcStateMachine:
+			return nil, fmt.Errorf("log_changes: the value of a %s fact is always logged", f.Kind)
+		}
+		f.LogChanges = b
 	}
 	if v, ok := t["type"]; ok {
 		s, ok := v.(string)
@@ -564,10 +602,22 @@ func (l *loader) parseTransitions(raw any, states map[string]bool) ([]*Transitio
 		return nil, fmt.Errorf("a state machine needs transitions")
 	}
 	var out []*Transition
+	names := map[string]bool{}
 	for i, m := range list {
+		// Errors name a transition by its name once it has a valid one.
+		label := transitionLabel("", i)
+		if name, ok := m["name"].(string); ok && validTransitionName(name) == nil {
+			label = transitionLabel(name, i)
+		}
 		tr, err := l.parseTransition(m, states)
 		if err != nil {
-			return nil, fmt.Errorf("transition %d: %w", i+1, err)
+			return nil, fmt.Errorf("%s: %w", label, err)
+		}
+		if tr.Name != "" {
+			if names[tr.Name] {
+				return nil, fmt.Errorf("%s: two transitions are named %q", label, tr.Name)
+			}
+			names[tr.Name] = true
 		}
 		out = append(out, tr)
 	}
@@ -578,10 +628,20 @@ func (l *loader) parseTransition(m map[string]any, states map[string]bool) (*Tra
 	tr := &Transition{}
 	for _, k := range sortedKeys(m) {
 		switch k {
-		case "from", "to", "when", "after", "do", KeyDoc, KeyAnnotations, KeyLabels:
+		case "name", "from", "to", "when", "after", "do", KeyDoc, KeyAnnotations, KeyLabels:
 		default:
-			return nil, fmt.Errorf("unknown key %q (expected from, to, when, after, do, doc, annotations or labels)", k)
+			return nil, fmt.Errorf("unknown key %q (expected name, from, to, when, after, do, doc, annotations or labels)", k)
 		}
+	}
+	if v, ok := m["name"]; ok {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("name must be a string")
+		}
+		if err := validTransitionName(s); err != nil {
+			return nil, err
+		}
+		tr.Name = s
 	}
 	var err error
 	if tr.Metadata, err = parseMetadata(m); err != nil {
@@ -629,6 +689,19 @@ func (l *loader) parseTransition(m map[string]any, states map[string]bool) (*Tra
 		}
 	}
 	return tr, nil
+}
+
+// validTransitionName checks a transition's name: not blank, and not
+// starting with "#", which transitions without a name use for their
+// position.
+func validTransitionName(s string) error {
+	switch {
+	case strings.TrimSpace(s) == "":
+		return fmt.Errorf("name must not be blank")
+	case strings.HasPrefix(s, "#"):
+		return fmt.Errorf("name must not start with \"#\" (that is how transitions without a name are numbered)")
+	}
+	return nil
 }
 
 // CheckState validates a value for a state fact.
@@ -778,7 +851,7 @@ func (c *Config) validate(reg *Registry) error {
 	for _, name := range c.FactOrder {
 		for i, tr := range c.Facts[name].Transitions {
 			if err := c.checkSets(tr.Do); err != nil {
-				return fmt.Errorf("fact %s: transition %d: %w", name, i+1, err)
+				return fmt.Errorf("fact %s: %s: %w", name, tr.Label(i), err)
 			}
 		}
 	}

@@ -23,13 +23,17 @@ func (c *Compiled) checkExportDependencies() error {
 	for _, name := range c.Config.FactOrder {
 		f := c.Facts[name]
 		deps[name] = append(deps[name], f.Deps...)
-		for i, tr := range f.Trans {
+		for _, tr := range f.Trans {
 			if len(tr.Do) == 0 {
 				continue
 			}
 			// A transition depends on how its machine got to the current
 			// state and whether earlier transitions can take precedence.
-			setter := fmt.Sprintf("transition %s #%d", name, i+1)
+			id := tr.ID
+			if tr.Name != "" {
+				id = fmt.Sprintf("%q", tr.Name)
+			}
+			setter := fmt.Sprintf("transition %s %s", name, id)
 			deps[setter] = []string{name}
 			addSetters(setter, tr.Do)
 		}

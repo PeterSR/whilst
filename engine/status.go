@@ -53,6 +53,9 @@ type FactStatus struct {
 
 // TransitionStatus describes one transition of a state machine.
 type TransitionStatus struct {
+	// Name is the transition's optional name, which is also its id in
+	// events (see Event).
+	Name string `json:"name,omitempty"`
 	// From lists the states it leaves; empty means any other state.
 	From  []string `json:"from,omitempty"`
 	To    string   `json:"to"`
@@ -147,7 +150,7 @@ func (e *Engine) Snapshot() Status {
 			fs.Source = fmt.Sprintf("state machine (%d transitions)", len(f.Def.Trans))
 		}
 		for i, tr := range f.Def.Trans {
-			ts := TransitionStatus{From: tr.From, To: tr.To, When: tr.Transition.When,
+			ts := TransitionStatus{Name: tr.Name, From: tr.From, To: tr.To, When: tr.Transition.When,
 				Doc: tr.Doc(), Annotations: tr.Annotations, Labels: tr.Labels}
 			if tr.After > 0 {
 				ts.After = tr.After.String()

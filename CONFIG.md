@@ -46,6 +46,7 @@ Keys every fact accepts:
 | `debounce` | A duration: a new value must hold this long before it counts, so shorter blips are ignored. |
 | `transform` | For imports and registered kinds. A CEL expression applied to the raw value, which it sees as `value`, such as `"!value"` or `"value / 1000"`. The result is then checked against `type`: for imports only lossless number conversions are accepted (as in the `type` row), while registered kinds convert as usual. |
 | `event` | For imports and registered kinds whose source reports occurrences, such as a signal. `true` makes every arrival count as an occurrence, including repeats. See [Event facts](#event-facts). Cannot be combined with `debounce`. |
+| `log_changes` | `true` makes the application's event log report every change of the fact's value (a `fact.value` event). Off by default, so a fact that changes often, such as a battery percentage, does not flood the log. The value of a `state` fact and the state of a `state_machine` are always reported, so they do not accept this key. Nothing in evaluation reads it. |
 | `doc`, `annotations`, `labels` | Text that is never evaluated. See [Metadata](#metadata). |
 
 A registered kind may accept more keys of its own.
@@ -122,7 +123,18 @@ A `state_machine` fact holds one of its states, as a string, and only its transi
 | `when` | A CEL condition. |
 | `after` | A duration: the machine must have been in its current state at least this long. |
 | `do` | Actions to run once each time the transition is taken: one action table or a list, as for rule `enter`. |
+| `name` | Optional. Any string that is not blank and does not start with `#`, unique within the machine. It identifies the transition in status, in config errors and in the event log. Nothing in evaluation reads it. |
 | `doc`, `annotations`, `labels` | Text that is never evaluated. See [Metadata](#metadata). |
+
+A transition without a `name` is identified by its position from 1, as `#2` in the event log and `transition 2` in errors. A position shifts when transitions are added or removed, so give a transition that something watches a name:
+
+```toml
+transitions = [
+  { name = "timeout", from = "waiting", to = "settled", after = "15m" },
+]
+```
+
+Like `doc`, a name does not affect what is kept across a reload: a machine keeps its state as long as the state still exists.
 
 A transition needs `when`, `after` or both. In each evaluation, the first transition in file order that leaves the current state and whose `when` and `after` hold is taken; then the transitions are checked again from the new state, so a chain of transitions whose conditions already hold happens at once (each one runs its own `do`). A machine takes at most as many transitions in one evaluation as it has states; one that keeps moving stops there with an error in status and goes on at the next `tick`.
 
