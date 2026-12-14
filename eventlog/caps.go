@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -21,7 +22,7 @@ const (
 // boundary.
 func capString(s string) string {
 	if !utf8.ValidString(s) {
-		s = fixUTF8(s)
+		s = strings.ToValidUTF8(s, "\uFFFD")
 	}
 	if len(s) <= MaxString {
 		return s
@@ -33,16 +34,11 @@ func capString(s string) string {
 	return s[:n]
 }
 
-func fixUTF8(s string) string {
-	out := make([]byte, 0, len(s))
-	for _, r := range s {
-		out = utf8.AppendRune(out, r)
-	}
-	return string(out)
-}
-
 // capDetail returns a deep, capped copy of a Detail map: the first
-// MaxEntries keys in sorted order, strings capped, lists and maps capped.
+// MaxEntries keys in sorted order, strings capped, lists and maps capped. A
+// key whose capped form is already present is skipped, so the first in sorted
+// order wins. Typed collections other than []any, []string, map[string]any
+// and map[string]string become their fmt.Sprint text.
 func capDetail(m map[string]any) map[string]any {
 	if m == nil {
 		return nil
@@ -61,7 +57,11 @@ func capMap(m map[string]any, depth int) map[string]any {
 	}
 	out := make(map[string]any, len(keys))
 	for _, k := range keys {
-		out[capString(k)] = capValue(m[k], depth+1)
+		ck := capString(k)
+		if _, dup := out[ck]; dup {
+			continue
+		}
+		out[ck] = capValue(m[k], depth+1)
 	}
 	return out
 }

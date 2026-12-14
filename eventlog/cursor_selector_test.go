@@ -29,13 +29,9 @@ func TestParseCursor(t *testing.T) {
 		"x:18446744073709551616", "x:99999999999999999999999", "x:\u0663", "x:1\x00",
 		"@5", strings.Repeat("a", 300) + ":1"}
 	for _, in := range bad {
-		if c, err := ParseCursor(in); err == nil && in != "@5" {
+		if c, err := ParseCursor(in); err == nil {
 			t.Errorf("%q parsed as %v", in, c)
 		}
-	}
-	// "@5" has no colon.
-	if _, err := ParseCursor("@5"); err == nil {
-		t.Error("@5 is not a cursor")
 	}
 }
 
@@ -113,6 +109,7 @@ func TestParseSelectorsJSON(t *testing.T) {
 		`[{"name":""}]`, `[{"bogus":1}]`, `[{"kind":5}]`, `[{}] []`, `[{}`, `garbage`,
 		`[{"kind":"` + strings.Repeat("a", 5000) + `"}]`,
 		"[" + strings.Repeat("{},", 64) + "{}]",
+		`[null]`, `[{}, null]`,
 	}
 	for _, in := range bad {
 		if s, err := ParseSelectorsJSON(in); err == nil {
@@ -121,6 +118,27 @@ func TestParseSelectorsJSON(t *testing.T) {
 	}
 	if _, err := ParseSelectorsJSON("[" + strings.Repeat("{},", 63) + "{}]"); err != nil {
 		t.Errorf("64 selectors: %v", err)
+	}
+}
+
+func TestMatchesLevel(t *testing.T) {
+	lv := Level{Kind: "rule.match", Name: "a", ID: "a#3", State: "matched"}
+	tests := []struct {
+		sel  Selector
+		want bool
+	}{
+		{Selector{}, true},
+		{Selector{Kind: "rule.*"}, true},
+		{Selector{Kind: "rule.match", Name: ptr("a"), State: ptr("matched")}, true},
+		{Selector{Name: ptr("a#3")}, false},
+		{Selector{Kind: "fact.*"}, false},
+		{Selector{Name: ptr("b")}, false},
+		{Selector{State: ptr("unmatched")}, false},
+	}
+	for i, tt := range tests {
+		if got := tt.sel.MatchesLevel(lv); got != tt.want {
+			t.Errorf("%d: %+v = %v, want %v", i, tt.sel, got, tt.want)
+		}
 	}
 }
 

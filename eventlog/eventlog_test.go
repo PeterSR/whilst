@@ -37,6 +37,7 @@ func newLog(size int) (*Log, *fakeClock) {
 	l := New(size)
 	l.now = c.now
 	l.start = t0
+	l.tmax = t0
 	return l, c
 }
 
@@ -296,7 +297,7 @@ func TestCaps(t *testing.T) {
 	if _, ok := e.Detail["map"].(map[string]any)["k15"]; !ok {
 		t.Error("first 16 sorted keys should be kept")
 	}
-	if len(e.Detail) != MaxEntries && len(e.Detail) != 10 {
+	if len(e.Detail) != 10 {
 		t.Errorf("detail = %d", len(e.Detail))
 	}
 	if _, err := json.Marshal(e); err != nil {
@@ -350,6 +351,12 @@ func TestEventJSON(t *testing.T) {
 
 func TestEventsInvalidSelector(t *testing.T) {
 	l, _ := newLog(3)
+	if _, err := l.Events("", make([]Selector, MaxSelectors+1), 0); err == nil {
+		t.Error("want an error for too many selectors")
+	}
+	if _, err := l.Events("", make([]Selector, MaxSelectors), 0); err != nil {
+		t.Errorf("MaxSelectors selectors: %v", err)
+	}
 	if _, err := l.Events("", []Selector{{Kind: "[a"}}, 0); err == nil {
 		t.Error("want an error for a bad glob")
 	}
@@ -447,5 +454,36 @@ func TestConcurrent(t *testing.T) {
 	wg.Wait()
 	if c := l.Cursor(); c.Seq != 5000 {
 		t.Errorf("cursor = %v", c)
+	}
+}
+
+func TestTimeClampStartsAtRunStart(t *testing.T) {
+	l, c := newLog(5)
+	raw := t0.Add(-10 * time.Second)
+	c.set(raw)
+	e := l.Append(Event{Kind: "k"})
+	if e.Time.Before(t0) {
+		t.Fatalf("Time %v is before the run start %v", e.Time, t0)
+	}
+	r, err := l.Events(fmt.Sprintf("@%d", raw.Add(5*time.Second).UnixMilli()), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The run started after that time, so a gap is right; the clamped event
+	// is still after it and must be returned.
+	if !r.Gap {
+		t.Error("@UNIXMS before the run start should report a gap")
+	}
+	if len(r.Events) != 1 {
+		t.Errorf("events = %d, want 1", len(r.Events))
+	}
+}
+
+func TestCapDetailKeyCollision(t *testing.T) {
+	long := strings.Repeat("k", MaxString)
+	d := map[string]any{long + "d": 4, long + "a": 1, long + "c": 3, long + "b": 2}
+	got := capDetail(d)
+	if len(got) != 1 || got[long] != 1 {
+		t.Errorf("got %v, want one key with the first in sorted order", got)
 	}
 }

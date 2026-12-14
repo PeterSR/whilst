@@ -55,6 +55,13 @@ func (s Selector) globOrAll() string {
 	return s.Kind
 }
 
+// MatchesLevel reports whether the level is picked by the selector: the kind
+// glob matches the level's kind, and the name and state, when set, match
+// exactly. A level's ID is ignored.
+func (s Selector) MatchesLevel(l Level) bool {
+	return s.Matches(Event{Kind: l.Kind, Name: l.Name, State: l.State})
+}
+
 // Matches reports whether the event is picked by the selector. A selector
 // with a bad glob matches nothing.
 func (s Selector) Matches(e Event) bool {
@@ -124,15 +131,22 @@ func ParseSelectorsJSON(str string) ([]Selector, error) {
 	}
 	dec := json.NewDecoder(strings.NewReader(str))
 	dec.DisallowUnknownFields()
-	var sels []Selector
-	if err := dec.Decode(&sels); err != nil {
+	var raw []*Selector
+	if err := dec.Decode(&raw); err != nil {
 		return nil, fmt.Errorf("filter: %w", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("filter: trailing data after the list")
 	}
-	if len(sels) > MaxSelectors {
+	if len(raw) > MaxSelectors {
 		return nil, fmt.Errorf("filter: more than %d selectors", MaxSelectors)
+	}
+	var sels []Selector
+	for i, p := range raw {
+		if p == nil {
+			return nil, fmt.Errorf("filter entry %d: null selector", i)
+		}
+		sels = append(sels, *p)
 	}
 	for i, s := range sels {
 		if err := s.Validate(); err != nil {
@@ -141,4 +155,3 @@ func ParseSelectorsJSON(str string) ([]Selector, error) {
 	}
 	return sels, nil
 }
-

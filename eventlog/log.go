@@ -13,7 +13,7 @@ import (
 const (
 	// DefaultSize is the number of events the daemon's log keeps.
 	DefaultSize = 1000
-	// DefaultLimit is the page size when a caller passes a limit of 0.
+	// DefaultLimit is the page size when a caller passes a limit of 0 or less.
 	DefaultLimit = 500
 )
 
@@ -89,6 +89,7 @@ func New(size int) *Log {
 		buf: make([]Event, size),
 	}
 	l.start = l.now().Round(0)
+	l.tmax = l.start
 	return l
 }
 
@@ -147,8 +148,8 @@ func (l *Log) at(seq uint64) *Event { return &l.buf[(seq-1)%uint64(len(l.buf))] 
 // Events returns events after since that match any selector (none means all).
 //
 // since is "RUN:SEQ" (events after it), "" (everything kept) or "@UNIXMS"
-// (events whose log Time is after that Unix time in milliseconds). limit 0
-// means DefaultLimit; at most limit events are returned.
+// (events whose log Time is after that Unix time in milliseconds). limit 0 or
+// less means DefaultLimit; at most limit events are returned.
 //
 // Reply.Next is the Seq of the last event examined, so filtered-out events
 // and events skipped by an @UNIXMS time advance it. With nothing examined it
@@ -164,6 +165,9 @@ func (l *Log) at(seq uint64) *Event { return &l.buf[(seq-1)%uint64(len(l.buf))] 
 func (l *Log) Events(since string, sel []Selector, limit int) (Reply, error) {
 	if limit <= 0 {
 		limit = DefaultLimit
+	}
+	if len(sel) > MaxSelectors {
+		return Reply{}, fmt.Errorf("more than %d selectors", MaxSelectors)
 	}
 	for i, s := range sel {
 		if err := s.Validate(); err != nil {
