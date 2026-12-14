@@ -154,3 +154,26 @@ func TestKindLists(t *testing.T) {
 		t.Errorf("kinds: %d levels, %d edges", len(LevelKinds), len(EdgeKinds))
 	}
 }
+
+func TestSelectorRemovalEvents(t *testing.T) {
+	removal := Event{Kind: "fact.value", Name: "mode", Prev: "a", State: "removed", Detail: map[string]any{"removed": true}}
+	real := Event{Kind: "fact.value", Name: "mode", Prev: "a", State: "removed"}
+	tests := []struct {
+		sel         Selector
+		removal, ok bool
+	}{
+		{Selector{Kind: "fact.value"}, true, true},
+		{Selector{Kind: "fact.value", Name: ptr("mode")}, true, true},
+		{Selector{Kind: "fact.value", Name: ptr("mode"), State: ptr("removed")}, false, true},
+		{Selector{Kind: "fact.value", State: ptr("a")}, false, false},
+		{Selector{Kind: "fact.value", State: ptr("")}, false, false},
+	}
+	for i, tt := range tests {
+		if got := tt.sel.Matches(removal); got != tt.removal {
+			t.Errorf("%d: removal event: %+v = %v, want %v", i, tt.sel, got, tt.removal)
+		}
+		if got := tt.sel.Matches(real); got != tt.ok {
+			t.Errorf("%d: value event: %+v = %v, want %v", i, tt.sel, got, tt.ok)
+		}
+	}
+}

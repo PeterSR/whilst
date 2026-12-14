@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -485,5 +486,39 @@ func TestCapDetailKeyCollision(t *testing.T) {
 	got := capDetail(d)
 	if len(got) != 1 || got[long] != 1 {
 		t.Errorf("got %v, want one key with the first in sorted order", got)
+	}
+}
+
+func TestCapLevel(t *testing.T) {
+	long := strings.Repeat("é", 400)
+	src := map[string]any{"s": long}
+	for i := 0; i < 40; i++ {
+		src[fmt.Sprintf("k%02d", i)] = i
+	}
+	in := Level{Kind: "fact.value", Name: long, ID: long, State: long, Detail: src}
+	out := CapLevel(in)
+	for _, s := range []string{out.Name, out.ID, out.State} {
+		if len(s) > MaxString || !utf8.ValidString(s) {
+			t.Errorf("not capped: %d bytes", len(s))
+		}
+	}
+	if len(out.Detail) != MaxEntries {
+		t.Errorf("detail has %d keys, want %d", len(out.Detail), MaxEntries)
+	}
+	if got, ok := out.Detail["s"].(string); ok && len(got) > MaxString {
+		t.Errorf("detail string %d bytes", len(got))
+	}
+	// The same cap as an event gets.
+	l := New(4)
+	ev := l.Append(Event{Kind: "fact.value", Name: long, State: long, Detail: src})
+	if ev.Name != out.Name || ev.State != out.State || !reflect.DeepEqual(ev.Detail, out.Detail) {
+		t.Errorf("level and event caps differ")
+	}
+	// A deep copy: the input is untouched.
+	if len(in.Detail) != 41 {
+		t.Errorf("input modified")
+	}
+	if CapLevel(Level{}).Detail != nil {
+		t.Errorf("nil detail became non-nil")
 	}
 }
